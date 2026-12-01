@@ -12,40 +12,13 @@
 //! # The one way out
 //!
 //! Compiled code never leaves its frame, calls, allocates, raises or roots
-//! anything. It runs the body from where it is entered for as long as each
+//! anything. It runs the body from its first instruction for as long as each
 //! instruction is one it lowers and its operands are ones it answers, then
 //! *bails out*: it writes the operand stack it holds to
 //! [`Activation::operands`] and answers the `pc` of the first instruction it
 //! did not run. The interpreter goes on from there with the stack and locals
 //! exactly as it would have had them. `Leave` and `Return` are bail-outs too,
 //! so every rule about leaving a frame stays the interpreter's.
-//!
-//! # Calls, and coming back after them
-//!
-//! The interpreter never recurses, so compiled code cannot run a callee and
-//! wait for its answer. A call — `Send`, `Yield`, `Super` — is a bail-out
-//! like any other: the loop makes it as it makes every call, through the
-//! site's call plan and inline cache when they hold a plain Ruby method for
-//! the receiver, and through its general dispatch when any of their guards
-//! misses. What is compiled is what comes after: the instruction after a
-//! call is a *continuation*, a second way into the same code. When the
-//! callee's frame leaves and the caller's is on top again, the loop's
-//! frame-change block enters the caller's code there, as it enters a fresh
-//! frame's at its first instruction, handing it the `pc` the frame is at
-//! ([`Activation::entry`]) and the operands above its locals. Code that has
-//! no entry at that `pc` for that many operands answers [`DECLINED`] and
-//! changes nothing.
-//!
-//! Entering there needs no stack map and no deoptimization: while the callee
-//! ran, everything of the caller's was on the interpreter's own stack, rooted
-//! as it always is, and the code is entered only from the state the bytecode
-//! itself has at that `pc`, whatever brought the frame there — a return, a
-//! `break` out of a block, a `rescue` landing, another thread's or fiber's
-//! turn ending. A call answered without a frame change, as a native's is,
-//! never comes back through that block: the rest of the body runs
-//! interpreted, which is the bail-out for a call the guards turned down.
-//!
-//! # What compiled code holds
 //!
 //! Since nothing in compiled code can collect, the values it moves between
 //! the frame's locals, the enclosing scopes' locals, `self`'s instance
@@ -92,14 +65,12 @@ use crate::value::Value;
 #[derive(Debug)]
 pub struct Activation {
     /// The frame's locals, [`Iseq::locals`]`.len()` of them: read, and
-    /// written only with a value from a local, an operand the frame had on
-    /// entry, an enclosing scope's local, [`Activation::receiver`], an
-    /// instance variable of it, a constant, or an immediate. `jit_enter`
-    /// roots them again after code that reads an enclosing scope, an
-    /// instance variable or a constant.
+    /// written only with a value from a local, an enclosing scope's local,
+    /// [`Activation::receiver`], an instance variable of it, a constant, or
+    /// an immediate. `jit_enter` roots them again after code that reads an
+    /// enclosing scope, an instance variable or a constant.
     pub locals: *mut Value,
-    /// The operand stack the frame has on entry, [`Activation::depth`] of
-    /// them from the bottom, and where the one the code leaves is written,
+    /// Where the operand stack the code leaves is written, from the bottom,
     /// [`Iseq::max_stack`] long.
     pub operands: *mut Value,
     /// The frame's `self`, for `PushSelf`.
@@ -112,8 +83,7 @@ pub struct Activation {
     pub fuel: u64,
     /// Written by the code: how many it ran, at most `fuel`.
     pub ran: u64,
-    /// How many operands the frame has on entry, in `operands`; written by
-    /// the code: how many values it left there.
+    /// Written by the code: how many values it wrote to `operands`.
     pub depth: u64,
     /// [`Activation::ops`] for `Float`.
     pub float_ops: u64,
@@ -124,9 +94,6 @@ pub struct Activation {
     /// `self`'s instance variables and the frame's sites' caches, when
     /// [`Compiled::ivars`] asked for them; nothing answers otherwise.
     pub ivars: Ivars,
-    /// The `pc` the frame is at: its first instruction, or one after a
-    /// call, where the code has a continuation (see "Calls" above).
-    pub entry: u64,
     /// What each of the frame's constant sites answers, from its first,
     /// `consts_len` of them, when [`Compiled::consts`] asked: the value its
     /// cache holds for this frame's lexical scope at the current constant
@@ -135,11 +102,6 @@ pub struct Activation {
     pub consts: *const Value,
     pub consts_len: u64,
 }
-
-/// What compiled code answers when it has no entry at
-/// [`Activation::entry`] for [`Activation::depth`] operands: it ran nothing
-/// and wrote nothing.
-pub const DECLINED: u64 = u64::MAX;
 
 /// `-@`'s bit in [`Activation::ops`] and [`Activation::float_ops`]: the one
 /// after the last [`crate::BinOp`].
@@ -225,9 +187,6 @@ pub struct Compiled {
     pub ivars: bool,
     /// Whether the code reads a constant: [`Activation::consts`].
     pub consts: bool,
-    /// Whether the code has a continuation, an entry past its first
-    /// instruction: a frame at any other `pc` is not offered to it.
-    pub resumes: bool,
 }
 
 /// A backend: what makes a body's [`Compiled`] code.
@@ -259,8 +218,6 @@ pub struct Stats {
     /// Entries that ran nothing: out of fuel, or bailing at the first
     /// instruction on its operands.
     pub idle: u64,
-    /// Of `entered`, those at a continuation: back in a frame after a call.
-    pub resumed: u64,
 }
 
 /// A heap's JIT: its backend, and the code it made for each body.

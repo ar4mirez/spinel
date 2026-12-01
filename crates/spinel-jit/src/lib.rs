@@ -105,7 +105,6 @@ impl Compiler for Backend {
             env_depth: plan.env_depth,
             ivars: plan.ivars,
             consts: plan.consts,
-            resumes: !plan.entries.is_empty(),
         })
     }
 }

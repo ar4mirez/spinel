@@ -10,17 +10,12 @@
 //! instruction in well-formed bytecode; a body where it is not, or that would
 //! overflow the stack the compiler sized, is not compiled at all.
 //!
-//! A call is where compiled code hands the frame to the interpreter, which
-//! makes it; the walk goes on past it, at the depth the call leaves, since
-//! the instruction after it is a continuation the code is entered at again
-//! when the callee returns (see [`spinel_vm::jit`], "Calls").
-//!
 //! A superinstruction is read as its [`Insn::head`]. The rest of its run
 //! follows it where the compiler wrote it, so what compiles is the unfused
 //! program, and each of its instructions is charged to the budget as the
 //! interpreter charges it.
 
-use spinel_vm::bytecode::{BinOp, BlockRef, ConstScope};
+use spinel_vm::bytecode::{BinOp, ConstScope};
 use spinel_vm::{Insn, Iseq, Value};
 
 /// What compiled code does for one instruction, the operands it takes from
@@ -76,12 +71,6 @@ pub enum Op {
     /// Push what constant site `n`, counted from the frame's first, answers
     /// on entry: its cache's value, or a bail-out when it has none.
     GetConst(u32),
-    /// A call taking `takes` operands, the receiver among them for a send:
-    /// compiled code stops there, with them on the stack, and the
-    /// interpreter makes it. The instruction after it is a continuation.
-    Call {
-        takes: u32,
-    },
 }
 
 /// What a [`Op::Branch`] asks of the value on top.
@@ -118,10 +107,6 @@ pub struct Plan {
     pub ivars: bool,
     /// Whether compiled code reads a constant.
     pub consts: bool,
-    /// The continuations compiled code can be entered at besides the first
-    /// instruction: the instruction after each call, where that is one it
-    /// performs.
-    pub entries: Vec<usize>,
 }
 
 impl Plan {
@@ -198,12 +183,6 @@ pub fn lower(insn: Insn, pc: usize, iseq: &Iseq) -> Option<Op> {
         Insn::BinOp(op) => Some(Op::BinOp(op)),
         Insn::Neg => Some(Op::Neg),
         Insn::Not => Some(Op::Not),
-        // The operands a call site takes below its one answer, as the
-        // compiler counts them: the receiver for a send, the positional
-        // arguments (a splat's array among them), the keyword values, a
-        // keyword hash and a passed block.
-        Insn::Send(index) => call(iseq, index, true),
-        Insn::Yield(index) | Insn::Super(index) => call(iseq, index, false),
         // A read from a lexical scope, which its site's cache answers for
         // the frame's scope at the current epoch: `A::X` has its module to
         // look in on the stack, which the cache asks the class of.
@@ -217,8 +196,8 @@ pub fn lower(insn: Insn, pc: usize, iseq: &Iseq) -> Option<Op> {
         // and `Class#new`'s receiver: compiled code stops at the
         // instruction, with the value on the stack.
         Insn::Leave | Insn::Return | Insn::Break | Insn::LeaveThroughEnsure => None,
-        // Everything else that may call, allocate, raise, read the heap
-        // beyond `self`, the environments and the caches, or change the
+        // Calls, and everything that may call, allocate, raise, read the
+        // heap beyond `self`, the environments and the caches, or change the
         // frames. Phase 6's later slices take some of these on (#122, #123,
         // #124).
         Insn::PushLit(_)
@@ -229,6 +208,9 @@ pub fn lower(insn: Insn, pc: usize, iseq: &Iseq) -> Option<Op> {
         | Insn::BlockToProc
         | Insn::NewArray(_)
         | Insn::CaseEq
+        | Insn::Send(_)
+        | Insn::Super(_)
+        | Insn::Yield(_)
         | Insn::MakeProc(..)
         | Insn::DefineMethod(_)
         | Insn::DefineSingleton(_)
@@ -278,18 +260,6 @@ pub fn lower(insn: Insn, pc: usize, iseq: &Iseq) -> Option<Op> {
     }
 }
 
-/// [`Op::Call`] for call site `index` of `iseq`, whose receiver is pushed
-/// when `receiver`; `None` for a site the body does not have.
-fn call(iseq: &Iseq, index: u32, receiver: bool) -> Option<Op> {
-    let site = iseq.call_sites.get(index as usize)?;
-    let takes = u32::from(receiver)
-        + u32::from(site.argc)
-        + u32::try_from(site.keywords.len()).ok()?
-        + u32::from(site.kwsplat)
-        + u32::from(site.block == BlockRef::Pass);
-    Some(Op::Call { takes })
-}
-
 /// How far an instruction is lowered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Coverage {
@@ -299,10 +269,6 @@ pub enum Coverage {
     Partly,
     /// Always a bail-out.
     Bails,
-    /// A call: compiled code stops at it with an [`Op::Call`], the
-    /// interpreter makes the call, and compiled code resumes at the
-    /// instruction after it. The call itself never runs in compiled code.
-    ExitResume,
     /// A superinstruction: read as its first instruction, the rest of its
     /// run following where the compiler wrote it.
     Fused,
@@ -314,7 +280,7 @@ pub enum Coverage {
 /// then fails when a sample has no row here, a row has no sample, a row is
 /// listed twice or [`lower`] disagrees with a row's class.
 pub const COVERAGE: &[(&str, Coverage, &str)] = {
-    use Coverage::{Bails, ExitResume, Fused, Lowered, Partly};
+    use Coverage::{Bails, Fused, Lowered, Partly};
     const CALLS: &str = "may call, allocate, raise or change the frames";
     &[
         ("PushNil", Lowered, "an immediate"),
@@ -368,19 +334,11 @@ pub const COVERAGE: &[(&str, Coverage, &str)] = {
         ("CaseEq", Bails, CALLS),
         (
             "Send",
-            ExitResume,
-            "compiled code stops at it and the interpreter makes the call, through the site's call plan and inline cache or, when a guard misses, its general dispatch; the code resumes after it when the callee's frame returns. A direct call through the inline cache waits for #123",
+            Bails,
+            "may call, allocate, raise or change the frames; the interpreter makes the call, and a direct call through the inline cache, with compiled code going on after it, waits for #123",
         ),
-        (
-            "Super",
-            ExitResume,
-            "as `Send`; a direct call waits for #123",
-        ),
-        (
-            "Yield",
-            ExitResume,
-            "as `Send`; a direct call waits for #123",
-        ),
+        ("Super", Bails, "as `Send`"),
+        ("Yield", Bails, "as `Send`"),
         ("LeaveThroughEnsure", Bails, "leaves the frame"),
         ("MakeProc", Bails, "allocates"),
         ("DefineMethod", Bails, "changes the class tables"),
@@ -489,7 +447,6 @@ const fn effect(op: Op) -> (u32, u32) {
         Op::Neg | Op::Not => (1, 1),
         Op::BinOp(_) => (2, 1),
         Op::GetConst(_) => (0, 1),
-        Op::Call { takes } => (takes, 1),
     }
 }
 
@@ -516,7 +473,6 @@ pub fn plan(iseq: &Iseq) -> Option<Plan> {
     let mut env_depth = 0;
     let mut ivars = false;
     let mut consts = false;
-    let mut calls = Vec::new();
     let mut work = vec![(0usize, 0u32)];
     while let Some((pc, depth)) = work.pop() {
         let insn = *iseq.insns.get(pc)?;
@@ -547,7 +503,6 @@ pub fn plan(iseq: &Iseq) -> Option<Plan> {
             }
             Op::GetIvar(_) | Op::SetIvar(_) => ivars = true,
             Op::GetConst(_) => consts = true,
-            Op::Call { .. } => calls.push(pc),
             _ => {}
         }
         steps[pc] = Some((Step::Lowered(op), depth));
@@ -562,28 +517,12 @@ pub fn plan(iseq: &Iseq) -> Option<Plan> {
     if matches!(steps.first(), Some(Some((Step::Bail, _)))) {
         return None;
     }
-    // A continuation where compiled code would do nothing before stopping
-    // again is not worth an entry: the interpreter runs that instruction.
-    let mut entries: Vec<usize> = calls
-        .into_iter()
-        .map(|pc| pc + 1)
-        .filter(|&next| {
-            matches!(
-                steps[next],
-                Some((Step::Lowered(op), _)) if !matches!(op, Op::Call { .. })
-            )
-        })
-        .collect();
-    entries.sort_unstable();
-    entries.dedup();
-    entries.retain(|&next| next != 0);
     Some(Plan {
         steps,
         max_depth,
         env_depth,
         ivars,
         consts,
-        entries,
     })
 }
 
@@ -607,7 +546,7 @@ mod tests {
             argc,
             splats: Vec::new(),
             keywords: Vec::new(),
-            block: BlockRef::None,
+            block: spinel_vm::bytecode::BlockRef::None,
             implicit_self: true,
             variable_call: false,
             kwsplat: false,
@@ -648,82 +587,6 @@ mod tests {
         assert_eq!(depth(6), Some(0));
         assert_eq!(plan.lowered(), 7);
         assert_eq!(plan.max_depth, 2);
-    }
-
-    #[test]
-    fn the_walk_goes_on_past_a_call_and_the_instruction_after_it_is_an_entry() {
-        // def fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)
-        let mut body = iseq(
-            vec![
-                Insn::GetLocal(0, 0),   // 0
-                Insn::PushInt(2),       // 1
-                Insn::BinOp(BinOp::Lt), // 2
-                Insn::JumpUnless(2),    // 3 -> 6
-                Insn::GetLocal(0, 0),   // 4
-                Insn::Leave,            // 5
-                Insn::PushSelf,         // 6
-                Insn::GetLocal(0, 0),   // 7
-                Insn::PushInt(1),       // 8
-                Insn::BinOp(BinOp::Sub),
-                Insn::Send(0), // 10
-                Insn::PushSelf,
-                Insn::GetLocal(0, 0),
-                Insn::PushInt(2),
-                Insn::BinOp(BinOp::Sub),
-                Insn::Send(0),           // 15
-                Insn::BinOp(BinOp::Add), // 16
-                Insn::Leave,
-            ],
-            1,
-            4,
-        );
-        body.call_sites = vec![site(1)];
-        let plan = plan(&body).expect("compiles");
-        assert_eq!(
-            plan.steps[10],
-            Some((Step::Lowered(Op::Call { takes: 2 }), 2))
-        );
-        assert_eq!(plan.steps[11].map(|(_, depth)| depth), Some(1));
-        assert_eq!(
-            plan.steps[16],
-            Some((Step::Lowered(Op::BinOp(BinOp::Add)), 2))
-        );
-        assert_eq!(plan.steps[17], Some((Step::Bail, 1)));
-        assert_eq!(plan.entries, vec![11, 16]);
-
-        // `yield` and `super` take no receiver; a keyword, a keyword hash
-        // and a passed block are operands too.
-        let mut wide = site(2);
-        wide.keywords = vec![0];
-        wide.kwsplat = true;
-        wide.block = BlockRef::Pass;
-        body.call_sites = vec![wide];
-        assert_eq!(lower(Insn::Send(0), 0, &body), Some(Op::Call { takes: 6 }));
-        assert_eq!(lower(Insn::Yield(0), 0, &body), Some(Op::Call { takes: 5 }));
-        assert_eq!(lower(Insn::Super(0), 0, &body), Some(Op::Call { takes: 5 }));
-        // A site the body does not have is not a call compiled code makes.
-        assert_eq!(lower(Insn::Send(1), 0, &body), None);
-
-        // The return of a call answered at once, or a call right after
-        // another, is not an entry: compiled code would run nothing there.
-        let mut body = iseq(
-            vec![
-                Insn::PushSelf,
-                Insn::PushSelf,
-                Insn::Send(0),
-                Insn::Send(1),
-                Insn::Leave,
-            ],
-            0,
-            2,
-        );
-        body.call_sites = vec![site(0), site(1)];
-        let nested = self::plan(&body).expect("compiles");
-        assert_eq!(
-            nested.steps[3],
-            Some((Step::Lowered(Op::Call { takes: 2 }), 2))
-        );
-        assert!(nested.entries.is_empty(), "{:?}", nested.entries);
     }
 
     #[test]
@@ -858,9 +721,9 @@ mod tests {
             (Insn::BlockToProc, false),
             (Insn::NewArray(2), false),
             (Insn::CaseEq, false),
-            (Insn::Send(0), true),
-            (Insn::Super(0), true),
-            (Insn::Yield(0), true),
+            (Insn::Send(0), false),
+            (Insn::Super(0), false),
+            (Insn::Yield(0), false),
             (Insn::LeaveThroughEnsure, false),
             (Insn::MakeProc(0, false), false),
             (Insn::DefineMethod(0), false),
@@ -1056,25 +919,21 @@ mod tests {
         body.call_sites = vec![site(0)];
         body.const_sites = 1;
         for &(name, coverage, why) in COVERAGE {
-            let mut calls = true;
             let lowered: Vec<bool> = samples
                 .iter()
                 .filter(|&&(insn, _)| self::name(insn) == name)
                 .map(|&(insn, expected)| {
-                    let op = lower(insn, 0, &body);
                     assert_eq!(
-                        op.is_some(),
+                        lower(insn, 0, &body).is_some(),
                         expected,
                         "{insn:?}: `lower` disagrees with the sample"
                     );
-                    calls &= matches!(op, Some(Op::Call { .. }));
                     expected
                 })
                 .collect();
             assert!(!lowered.is_empty(), "{name} has no sample");
             let holds = match coverage {
-                Coverage::Lowered | Coverage::Fused => lowered.iter().all(|&l| l) && !calls,
-                Coverage::ExitResume => calls,
+                Coverage::Lowered | Coverage::Fused => lowered.iter().all(|&l| l),
                 Coverage::Bails => lowered.iter().all(|&l| !l),
                 Coverage::Partly => lowered.contains(&true) && lowered.contains(&false),
             };
