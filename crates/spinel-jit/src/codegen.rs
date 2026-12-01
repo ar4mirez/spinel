@@ -52,6 +52,10 @@ pub fn build(func: &mut ir::Function, context: &mut FunctionBuilderContext, plan
     let ivar = |b: &mut FunctionBuilder, offset: usize| {
         field(b, std::mem::offset_of!(Activation, ivars) + offset)
     };
+    let consts = plan.consts.then(|| ConstFields {
+        values: field(&mut b, std::mem::offset_of!(Activation, consts)),
+        len: field(&mut b, std::mem::offset_of!(Activation, consts_len)),
+    });
     let (envs, ivars) = (
         (plan.env_depth > 0).then(|| field(&mut b, std::mem::offset_of!(Activation, envs))),
         plan.ivars.then(|| IvarFields {
@@ -196,6 +200,21 @@ pub fn build(func: &mut ir::Function, context: &mut FunctionBuilderContext, plan
                 b.ins().store(flags, value, at, 0);
                 b.ins().jump(block_at(pc + 1), &[]);
             }
+            Op::GetConst(site) => {
+                let consts = consts.expect("the plan reads constants");
+                let inside =
+                    b.ins()
+                        .icmp_imm(IntCC::UnsignedGreaterThan, consts.len, i64::from(site));
+                guard(&mut b, inside, bail);
+                let offset = i32::try_from(u64::from(site) * 8).expect("a small body");
+                let value = b.ins().load(word, flags, consts.values, offset);
+                // `UNDEF` for a site whose cache does not answer.
+                let found = b.ins().icmp_imm(IntCC::NotEqual, value, bits(Value::UNDEF));
+                guard(&mut b, found, bail);
+                charge(&mut b);
+                b.def_var(depth_vars[depth], value);
+                b.ins().jump(block_at(pc + 1), &[]);
+            }
             Op::Jump(target) => {
                 charge(&mut b);
                 b.ins().jump(block_at(target), &[]);
@@ -324,6 +343,13 @@ pub fn signature(call_conv: cranelift_codegen::isa::CallConv) -> ir::Signature {
 /// A value's word, as Cranelift's immediates take it.
 fn bits(value: Value) -> i64 {
     value.to_bits() as i64
+}
+
+/// [`Activation::consts`] and its length, loaded once on entry.
+#[derive(Clone, Copy)]
+struct ConstFields {
+    values: ir::Value,
+    len: ir::Value,
 }
 
 /// The fields of [`Activation::ivars`], loaded once on entry.

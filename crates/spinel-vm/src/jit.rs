@@ -22,21 +22,23 @@
 //!
 //! Since nothing in compiled code can collect, the values it moves between
 //! the frame's locals, the enclosing scopes' locals, `self`'s instance
-//! variables and its operand stack stay valid while it runs: each is an
-//! immediate, the frame's `self`, or a value one of those held on entry.
-//! Afterwards a local may hold the only reference to a value read from
-//! `self`'s instance variables or an enclosing scope, the place it came from
-//! having been overwritten, and no handle names it; so after code that reads
-//! either, `jit_enter` has the loop root the frame's locals again, as it
-//! roots the operands the code left, before the next instruction can
-//! collect.
+//! variables, the constants its sites' caches hold and its operand stack
+//! stay valid while it runs: each is an immediate, the frame's `self`, or a
+//! value one of those held on entry. Afterwards a local may hold the only
+//! reference to a value read from `self`'s instance variables, an enclosing
+//! scope or a constant, the place it came from having been overwritten, and
+//! no handle names it; so after code that reads any of them, `jit_enter` has
+//! the loop root the frame's locals again, as it roots the operands the code
+//! left, before the next instruction can collect.
 //!
 //! What compiled code reads beyond the frame, `jit_enter` resolves for it on
 //! entry with the heap's own accessors, as [`Compiled`] asks: the enclosing
-//! scopes' locals ([`Activation::envs`]) and `self`'s instance variables
-//! beside the frame's sites' caches ([`Activation::ivars`]). So the heap's
-//! layout stays this crate's, and compiled code indexes only memory whose
-//! length it is handed, bailing out where the interpreter would look further.
+//! scopes' locals ([`Activation::envs`]), `self`'s instance variables
+//! beside the frame's sites' caches ([`Activation::ivars`]) and what the
+//! frame's constant sites' caches answer now ([`Activation::consts`]). So
+//! the heap's layout stays this crate's, and compiled code indexes only
+//! memory whose length it is handed, bailing out where the interpreter would
+//! look further.
 //!
 //! # The budget
 //!
@@ -52,7 +54,7 @@
 
 use std::collections::HashMap;
 
-use crate::bytecode::Iseq;
+use crate::bytecode::{Insn, Iseq};
 use crate::value::Value;
 
 /// What compiled code reads and writes, at the offsets `repr(C)` gives it.
@@ -64,9 +66,9 @@ use crate::value::Value;
 pub struct Activation {
     /// The frame's locals, [`Iseq::locals`]`.len()` of them: read, and
     /// written only with a value from a local, an enclosing scope's local,
-    /// [`Activation::receiver`], an instance variable of it, or an
-    /// immediate. `jit_enter` roots them again after code that reads an
-    /// enclosing scope or an instance variable.
+    /// [`Activation::receiver`], an instance variable of it, a constant, or
+    /// an immediate. `jit_enter` roots them again after code that reads an
+    /// enclosing scope, an instance variable or a constant.
     pub locals: *mut Value,
     /// Where the operand stack the code leaves is written, from the bottom,
     /// [`Iseq::max_stack`] long.
@@ -92,6 +94,13 @@ pub struct Activation {
     /// `self`'s instance variables and the frame's sites' caches, when
     /// [`Compiled::ivars`] asked for them; nothing answers otherwise.
     pub ivars: Ivars,
+    /// What each of the frame's constant sites answers, from its first,
+    /// `consts_len` of them, when [`Compiled::consts`] asked: the value its
+    /// cache holds for this frame's lexical scope at the current constant
+    /// epoch, or [`Value::UNDEF`], which no constant holds, for a site whose
+    /// cache does not answer or whose name has an autoload. Null otherwise.
+    pub consts: *const Value,
+    pub consts_len: u64,
 }
 
 /// `-@`'s bit in [`Activation::ops`] and [`Activation::float_ops`]: the one
@@ -176,6 +185,8 @@ pub struct Compiled {
     /// Whether the code reads or writes an instance variable:
     /// [`Activation::ivars`].
     pub ivars: bool,
+    /// Whether the code reads a constant: [`Activation::consts`].
+    pub consts: bool,
 }
 
 /// A backend: what makes a body's [`Compiled`] code.
@@ -218,10 +229,17 @@ pub(crate) struct Jit {
     /// By the body's call-cache base, which is unique to it in this heap
     /// (`CallCaches::enter`): `None` for a body compiled to nothing.
     code: HashMap<u32, Option<Compiled>>,
+    /// By the same base, for a body whose code reads constants: the name
+    /// each of its constant sites reads, as an index into
+    /// [`Iseq::symbols`], so that a site whose name has an autoload can be
+    /// told from one whose name has none.
+    const_names: HashMap<u32, Box<[u32]>>,
     /// Where compiled code writes its operands, grown to the deepest body.
     pub(crate) scratch: Vec<Value>,
     /// Where the enclosing scopes' locals are put for [`Activation::envs`].
     pub(crate) envs: Vec<Locals>,
+    /// Where the constant sites' answers are put for [`Activation::consts`].
+    pub(crate) consts: Vec<Value>,
     pub(crate) stats: Stats,
 }
 
@@ -232,8 +250,10 @@ impl Jit {
             compiler: None,
             started: false,
             code: HashMap::new(),
+            const_names: HashMap::new(),
             scratch: Vec::new(),
             envs: Vec::new(),
+            consts: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -245,6 +265,13 @@ impl Jit {
 
     pub(crate) fn stats(&self) -> Stats {
         self.stats
+    }
+
+    /// What each constant site of the body at `base` reads, by its index
+    /// into [`Iseq::symbols`]: see [`Jit::const_names`]. Empty for a body
+    /// whose code reads none.
+    pub(crate) fn const_names(&self, base: u32) -> &[u32] {
+        self.const_names.get(&base).map_or(&[], |names| &names[..])
     }
 
     /// The body's code, compiling it the first time it is asked for.
@@ -261,6 +288,19 @@ impl Jit {
             self.stats.compiled += 1;
         } else {
             self.stats.declined += 1;
+        }
+        if entry.is_some_and(|compiled| compiled.consts) {
+            let first = iseq.call_sites.len() as u32 + iseq.ivar_sites;
+            let mut names = vec![u32::MAX; iseq.const_sites as usize].into_boxed_slice();
+            for insn in &iseq.insns {
+                if let Insn::GetConst(name, _, site) = *insn
+                    && let Some(at) = site.checked_sub(first)
+                    && let Some(slot) = names.get_mut(at as usize)
+                {
+                    *slot = name;
+                }
+            }
+            self.const_names.insert(base, names);
         }
         self.code.insert(base, entry);
         entry

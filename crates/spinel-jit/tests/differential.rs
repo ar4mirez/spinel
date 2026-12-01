@@ -393,6 +393,72 @@ fn compiled_code_charges_the_budget_instruction_for_instruction() {
     assert!(stats.unwrap().ran > 2_000);
 }
 
+#[test]
+fn constants_are_read_through_their_sites_caches() {
+    agree_compiled(
+        "K = 5\nmodule Mod\n  K = 7\n  def self.get = K\nend\ndef get_k = K\n\
+         class Node\n  def initialize(l, r)\n    @l = l\n    @r = r\n  end\n\
+         def check = @l ? 1 + @l.check + @r.check : 1\nend\n\
+         def make(d) = d == 0 ? Node.new(nil, nil) : Node.new(make(d - 1), make(d - 1))\n\
+         [get_k, get_k, Mod.get, Mod.get, make(4).check, make(4).check, ::K, Mod::K]",
+        100,
+    );
+    // A body that starts with a constant read runs compiled once its cache
+    // holds it: three instructions a call, two of them reads.
+    // So it runs as many instructions compiled as its twin that adds two
+    // literals, but for the first call's, which fills the cache.
+    let literal = agree_compiled(
+        "K = 3\ndef k = 3 + 3\ndef run = 200.times { k }\nrun\nk",
+        500,
+    );
+    let read = agree_compiled(
+        "K = 3\ndef k = K + K\ndef run = 200.times { k }\nrun\nk",
+        500,
+    );
+    assert!(
+        read.ran + 3 >= literal.ran,
+        "the reads ran compiled: {read:?} against {literal:?}"
+    );
+    // A constant assigned between two reads, one removed, and one read
+    // under two lexical scopes.
+    agree_compiled(
+        "def get = [C, C + 1]\nC = 1\na = get\nObject.send(:remove_const, :C)\nC = 2\nb = get\n\
+         Object.send(:remove_const, :C)\nc = (get rescue $!.class)\n\
+         class A\n  K = :a\nend\nclass B\n  K = :b\nend\nK = :top\nblk = proc { K }\n\
+         code = 'def k = K'\nA.class_eval(code)\nB.class_eval(code)\n\
+         [a, b, c, A.new.k, B.new.k, A.new.k, A.class_eval(&blk), B.class_eval(&blk), blk.call]",
+        4,
+    );
+    // A name with an autoload is the interpreter's to load; once loaded,
+    // the read is compiled like any other.
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("differential-autoload");
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let zed = dir.join("zed.rb");
+    std::fs::write(&zed, "Zed = 42\n").expect("the autoloaded file");
+    agree(&format!(
+        "K2 = 3\nautoload :Zed, {:?}\ndef get = [K2, Zed]\n[get, get, get]",
+        zed.display().to_string()
+    ));
+    // An autoload of another name leaves a read the cache answers compiled.
+    let read = agree_compiled(
+        "autoload :Unused, '/nonexistent/unused'\nK = 3\ndef k = K + K\ndef run = 200.times { k }\nrun\nk",
+        500,
+    );
+    assert!(
+        read.ran + 3 >= literal.ran,
+        "the reads ran compiled with an autoload elsewhere: {read:?} against {literal:?}"
+    );
+}
+
+#[test]
+fn a_constant_compiled_code_stores_in_a_local_outlives_a_collection() {
+    agree_compiled(
+        "S = 'x' * 50\ndef take\n  x = S\n  Object.send(:remove_const, :S)\n  y = 'q' * 64\n  [x == 'x' * 50, x.size]\nend\n\
+         50_000.times { |i| [i] }\nGC.stress = true\nr = take\nGC.stress = false\nr",
+        2,
+    );
+}
+
 /// The measured table `spinel-vm`'s own end-to-end test holds the interpreter
 /// to, with the JIT forced on: every row's methods, and the core library's
 /// methods each calls, compiled on first entry.

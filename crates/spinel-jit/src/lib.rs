@@ -104,6 +104,7 @@ impl Compiler for Backend {
             entry,
             env_depth: plan.env_depth,
             ivars: plan.ivars,
+            consts: plan.consts,
         })
     }
 }
