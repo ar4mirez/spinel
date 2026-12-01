@@ -20336,6 +20336,14 @@ fn jit_enter(
     {
         return None;
     }
+    if frame.pc != 0
+        && !matches!(
+            iseq.insns.get(frame.pc - 1).map(|insn| insn.head()),
+            Some(Insn::Send(_) | Insn::Yield(_) | Insn::Super(_))
+        )
+    {
+        return None;
+    }
     let compiled = scope.jit_mut()?.entry(frame.cache_base, iseq)?;
     if frame.pc != 0 && !compiled.resumes {
         return None;

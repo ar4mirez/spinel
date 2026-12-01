@@ -299,6 +299,10 @@ pub enum Coverage {
     Partly,
     /// Always a bail-out.
     Bails,
+    /// A call: compiled code stops at it with an [`Op::Call`], the
+    /// interpreter makes the call, and compiled code resumes at the
+    /// instruction after it. The call itself never runs in compiled code.
+    ExitResume,
     /// A superinstruction: read as its first instruction, the rest of its
     /// run following where the compiler wrote it.
     Fused,
@@ -310,7 +314,7 @@ pub enum Coverage {
 /// then fails when a sample has no row here, a row has no sample, a row is
 /// listed twice or [`lower`] disagrees with a row's class.
 pub const COVERAGE: &[(&str, Coverage, &str)] = {
-    use Coverage::{Bails, Fused, Lowered, Partly};
+    use Coverage::{Bails, ExitResume, Fused, Lowered, Partly};
     const CALLS: &str = "may call, allocate, raise or change the frames";
     &[
         ("PushNil", Lowered, "an immediate"),
@@ -364,11 +368,19 @@ pub const COVERAGE: &[(&str, Coverage, &str)] = {
         ("CaseEq", Bails, CALLS),
         (
             "Send",
-            Lowered,
-            "a call: compiled code stops at it and the interpreter makes it, through the site's call plan and inline cache or, when a guard misses, its general dispatch; the code goes on after it when the callee's frame returns",
+            ExitResume,
+            "compiled code stops at it and the interpreter makes the call, through the site's call plan and inline cache or, when a guard misses, its general dispatch; the code resumes after it when the callee's frame returns. A direct call through the inline cache waits for #123",
         ),
-        ("Super", Lowered, "a call, as `Send`"),
-        ("Yield", Lowered, "a call, as `Send`"),
+        (
+            "Super",
+            ExitResume,
+            "as `Send`; a direct call waits for #123",
+        ),
+        (
+            "Yield",
+            ExitResume,
+            "as `Send`; a direct call waits for #123",
+        ),
         ("LeaveThroughEnsure", Bails, "leaves the frame"),
         ("MakeProc", Bails, "allocates"),
         ("DefineMethod", Bails, "changes the class tables"),
@@ -1044,21 +1056,25 @@ mod tests {
         body.call_sites = vec![site(0)];
         body.const_sites = 1;
         for &(name, coverage, why) in COVERAGE {
+            let mut calls = true;
             let lowered: Vec<bool> = samples
                 .iter()
                 .filter(|&&(insn, _)| self::name(insn) == name)
                 .map(|&(insn, expected)| {
+                    let op = lower(insn, 0, &body);
                     assert_eq!(
-                        lower(insn, 0, &body).is_some(),
+                        op.is_some(),
                         expected,
                         "{insn:?}: `lower` disagrees with the sample"
                     );
+                    calls &= matches!(op, Some(Op::Call { .. }));
                     expected
                 })
                 .collect();
             assert!(!lowered.is_empty(), "{name} has no sample");
             let holds = match coverage {
-                Coverage::Lowered | Coverage::Fused => lowered.iter().all(|&l| l),
+                Coverage::Lowered | Coverage::Fused => lowered.iter().all(|&l| l) && !calls,
+                Coverage::ExitResume => calls,
                 Coverage::Bails => lowered.iter().all(|&l| !l),
                 Coverage::Partly => lowered.contains(&true) && lowered.contains(&false),
             };
