@@ -369,8 +369,17 @@ fn compiled_code_charges_the_budget_instruction_for_instruction() {
 
     // The fewest instructions a program needs is the same compiled: compiled
     // code runs one exactly when the interpreter would have.
-    let source = format!("{COUNT}count(300)");
-    let passes = |jit: bool, budget: u64| run(&source, jit, Some(budget)).0.is_ok();
+    the_fewest_instructions_agree(&format!("{COUNT}count(300)"), 2_000);
+    // The same where the frames are pushed and popped by the interpreter's
+    // call loop, which enters each one's compiled code on the fuel its
+    // stretch has left (#931).
+    the_fewest_instructions_agree(&format!("{FIB}fib(12)"), 1_000);
+}
+
+/// The fewest instructions `source` needs is the same with the JIT forced,
+/// with more than `ran` of them run compiled.
+fn the_fewest_instructions_agree(source: &str, ran: u64) {
+    let passes = |jit: bool, budget: u64| run(source, jit, Some(budget)).0.is_ok();
     let (mut low, mut high) = (1u64, 1_000_000u64);
     assert!(passes(false, high));
     while low < high {
@@ -383,14 +392,15 @@ fn compiled_code_charges_the_budget_instruction_for_instruction() {
     }
     assert!(
         passes(true, low),
-        "the JIT needs more than the {low} the interpreter does"
+        "{source}\nthe JIT needs more than the {low} the interpreter does"
     );
     assert!(
         !passes(true, low - 1),
-        "the JIT ran in fewer than the {low} the interpreter needs"
+        "{source}\nthe JIT ran in fewer than the {low} the interpreter needs"
     );
-    let (_, stats) = run(&source, true, Some(low));
-    assert!(stats.unwrap().ran > 2_000);
+    let (_, stats) = run(source, true, Some(low));
+    let stats = stats.unwrap();
+    assert!(stats.ran > ran, "{source}\n{stats:?}");
 }
 
 #[test]

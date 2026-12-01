@@ -55,7 +55,14 @@
 use std::collections::HashMap;
 
 use crate::bytecode::{Insn, Iseq};
-use crate::value::Value;
+use crate::value::{BuildSymbolHasher, Value};
+
+/// A map by a body's call-cache base. Bases are offsets into the heap's
+/// call-cache table, handed out in increasing order from zero
+/// (`CallCaches::enter`), so [`crate::value::SymbolHasher`]'s reasoning holds
+/// for them as for symbol ids: no key comes from input, and one multiply is
+/// all the hash needs. Looked up at every entry to compiled code (#931).
+type ByBase<V> = HashMap<u32, V, BuildSymbolHasher>;
 
 /// What compiled code reads and writes, at the offsets `repr(C)` gives it.
 ///
@@ -195,8 +202,8 @@ pub struct Compiled {
 /// lives as long as it does.
 pub trait Compiler: Send {
     /// Compile `iseq`, or `None` when there is nothing to run compiled: its
-    /// first instruction is one the backend does not lower, or the host has
-    /// no code generator.
+    /// first instruction is one the backend does not lower, too little of it
+    /// lowers to pay for entering it, or the host has no code generator.
     fn compile(&mut self, iseq: &Iseq) -> Option<Compiled>;
 }
 
@@ -228,12 +235,12 @@ pub(crate) struct Jit {
     started: bool,
     /// By the body's call-cache base, which is unique to it in this heap
     /// (`CallCaches::enter`): `None` for a body compiled to nothing.
-    code: HashMap<u32, Option<Compiled>>,
+    code: ByBase<Option<Compiled>>,
     /// By the same base, for a body whose code reads constants: the name
     /// each of its constant sites reads, as an index into
     /// [`Iseq::symbols`], so that a site whose name has an autoload can be
     /// told from one whose name has none.
-    const_names: HashMap<u32, Box<[u32]>>,
+    const_names: ByBase<Box<[u32]>>,
     /// Where compiled code writes its operands, grown to the deepest body.
     pub(crate) scratch: Vec<Value>,
     /// Where the enclosing scopes' locals are put for [`Activation::envs`].
@@ -249,8 +256,8 @@ impl Jit {
             factory,
             compiler: None,
             started: false,
-            code: HashMap::new(),
-            const_names: HashMap::new(),
+            code: ByBase::default(),
+            const_names: ByBase::default(),
             scratch: Vec::new(),
             envs: Vec::new(),
             consts: Vec::new(),
