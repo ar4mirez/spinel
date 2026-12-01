@@ -242,6 +242,17 @@ fn float_arithmetic_on_flonums_and_the_doubles_that_need_the_heap() {
 }
 
 #[test]
+fn a_float_body_called_from_an_integer_loop_runs_compiled_at_every_call() {
+    let stats = agree_compiled(
+        "def dist(a, b) = a * a + b * b\n\
+         def calls(n, x, y)\n  i = 0\n  last = nil\n  while i < n\n    last = dist(x, y)\n    i += 1\n  end\n  [i, last]\nend\n\
+         calls(2_000, 1.5, 2.5)",
+        2_000,
+    );
+    assert!(stats.entered >= 2_000, "a frame per call: {stats:?}");
+}
+
+#[test]
 fn a_redefined_float_or_integer_operator_is_heard_by_compiled_code() {
     agree_compiled(
         "def f(a, b) = [a * b, a / b, -a]\nbefore = [f(1.5, 2.0), f(6, 4)]\n\

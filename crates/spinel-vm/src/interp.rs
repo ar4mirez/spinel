@@ -21947,6 +21947,25 @@ fn calls_loop<const MORE: bool>(
         }
         ran += 1;
         let top = frames.len() - 1;
+        // A frame just pushed runs its compiled code first, when a JIT is
+        // installed (#931), as in `run`'s frame-change block: on the fuel
+        // left before `room`, so it never runs past the slow step `run`
+        // takes next, and on from where it bailed. Ahead of the flavour
+        // check, so a body of either flavour runs compiled, and a switch
+        // carries on from where it bailed; `at` is asked first, so the
+        // JIT-off loop pays one compare for each frame it pushes.
+        if at == 0
+            && state.jit
+            && let Some((pc, done)) =
+                jit_enter(scope, stack, &frames[top], room.saturating_sub(ran))
+        {
+            at = pc;
+            ran += done;
+            if ran >= room {
+                insn = frames[top].iseq.insns[at];
+                continue;
+            }
+        }
         // A Float operator run above may have just made this frame's
         // stretches `more_stretch`'s; a call or a return may have reached a
         // frame of the other flavour.
@@ -21959,22 +21978,6 @@ fn calls_loop<const MORE: bool>(
                 break true;
             }
             checked = base;
-        }
-        // A frame just pushed runs its compiled code first, when a JIT is
-        // installed (#931), as in `run`'s frame-change block: on the fuel
-        // left before `room`, so it never runs past the slow step `run`
-        // takes next, and on from where it bailed.
-        if state.jit
-            && at == 0
-            && let Some((pc, done)) =
-                jit_enter(scope, stack, &frames[top], room.saturating_sub(ran))
-        {
-            at = pc;
-            ran += done;
-            if ran >= room {
-                insn = frames[top].iseq.insns[at];
-                continue;
-            }
         }
         // A stretch would stop at once at an instruction answered here, and
         // its setting up and putting away is then all it would do: the
