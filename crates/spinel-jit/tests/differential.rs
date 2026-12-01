@@ -242,6 +242,17 @@ fn float_arithmetic_on_flonums_and_the_doubles_that_need_the_heap() {
 }
 
 #[test]
+fn a_float_body_called_from_an_integer_loop_runs_compiled_at_every_call() {
+    let stats = agree_compiled(
+        "def dist(a, b) = a * a + b * b\n\
+         def calls(n, x, y)\n  i = 0\n  last = nil\n  while i < n\n    last = dist(x, y)\n    i += 1\n  end\n  [i, last]\nend\n\
+         calls(2_000, 1.5, 2.5)",
+        2_000,
+    );
+    assert!(stats.entered >= 2_000, "a frame per call: {stats:?}");
+}
+
+#[test]
 fn a_redefined_float_or_integer_operator_is_heard_by_compiled_code() {
     agree_compiled(
         "def f(a, b) = [a * b, a / b, -a]\nbefore = [f(1.5, 2.0), f(6, 4)]\n\
@@ -369,8 +380,17 @@ fn compiled_code_charges_the_budget_instruction_for_instruction() {
 
     // The fewest instructions a program needs is the same compiled: compiled
     // code runs one exactly when the interpreter would have.
-    let source = format!("{COUNT}count(300)");
-    let passes = |jit: bool, budget: u64| run(&source, jit, Some(budget)).0.is_ok();
+    the_fewest_instructions_agree(&format!("{COUNT}count(300)"), 2_000);
+    // The same where the frames are pushed and popped by the interpreter's
+    // call loop, which enters each one's compiled code on the fuel its
+    // stretch has left (#931).
+    the_fewest_instructions_agree(&format!("{FIB}fib(12)"), 1_000);
+}
+
+/// The fewest instructions `source` needs is the same with the JIT forced,
+/// with more than `ran` of them run compiled.
+fn the_fewest_instructions_agree(source: &str, ran: u64) {
+    let passes = |jit: bool, budget: u64| run(source, jit, Some(budget)).0.is_ok();
     let (mut low, mut high) = (1u64, 1_000_000u64);
     assert!(passes(false, high));
     while low < high {
@@ -383,14 +403,15 @@ fn compiled_code_charges_the_budget_instruction_for_instruction() {
     }
     assert!(
         passes(true, low),
-        "the JIT needs more than the {low} the interpreter does"
+        "{source}\nthe JIT needs more than the {low} the interpreter does"
     );
     assert!(
         !passes(true, low - 1),
-        "the JIT ran in fewer than the {low} the interpreter needs"
+        "{source}\nthe JIT ran in fewer than the {low} the interpreter needs"
     );
-    let (_, stats) = run(&source, true, Some(low));
-    assert!(stats.unwrap().ran > 2_000);
+    let (_, stats) = run(source, true, Some(low));
+    let stats = stats.unwrap();
+    assert!(stats.ran > ran, "{source}\n{stats:?}");
 }
 
 #[test]

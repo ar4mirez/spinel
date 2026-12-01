@@ -2699,9 +2699,9 @@ fn run<'h>(
     // program is allowed to run for as long as it runs.
     let mut budget = scope.budget().unwrap_or(u64::MAX);
     // Whether a JIT is installed (#120): asked once, since one is installed
-    // before the program runs. It keeps the loop off `run_calls`, which
-    // pushes and pops frames without the frame-change block below, where a
-    // frame's compiled code is entered.
+    // before the program runs. A frame's compiled code is entered in the
+    // frame-change block below, and in `run_calls` for the frames it pushes
+    // without coming back here (#931).
     let jit = scope.jit_installed();
 
     // The refusal boundaries on the stack, innermost last, as
@@ -2946,17 +2946,19 @@ fn run<'h>(
                 reload!();
                 // A frame that has run nothing yet runs its compiled code
                 // first, when a JIT is installed (#120), and the loop goes on
-                // where that bailed out.
+                // where that bailed out. Its fuel is the instructions the
+                // loop would run before its next slow step: the k-th runs at
+                // `budget - k`, and the slow step is at `limit`.
                 if jit
                     && cur_pc == 0
-                    && let Some(pc) = jit_enter(
+                    && let Some((pc, ran)) = jit_enter(
                         scope,
                         &mut stack,
                         &frames[frames.len() - 1],
-                        &mut budget,
-                        limit,
+                        budget.saturating_sub(limit).saturating_sub(1),
                     )
                 {
+                    budget -= ran;
                     cur_pc = pc;
                     sync_out!();
                     continue;
@@ -3152,7 +3154,6 @@ fn run<'h>(
                     && !scope.tracing_allocations()
                     && !scope.has_pending_finalizers()
                     && !threads::turn_owed(scope)
-                    && !jit
                 {
                     let ran = run_calls(
                         scope,
@@ -3164,6 +3165,7 @@ fn run<'h>(
                         LightCalls {
                             root_limit,
                             ids: &mut ids,
+                            jit,
                         },
                     );
                     declined = ran.declined;
@@ -20341,23 +20343,47 @@ fn jit_consts(scope: &mut HandleScope<'_>, frame: &Call) -> Option<()> {
     Some(())
 }
 
+/// The locals of the `depth` scopes around `frame`, nearest first, as
+/// `env_local` walks them for a frame whose own locals are on the stack: put
+/// in `Jit::envs` for [`crate::jit::Activation::envs`]. Answers whether the
+/// chain was that long. Out of line, as [`jit_consts`] is, so `jit_enter`
+/// stays small for code that reads no enclosing scope.
+#[inline(never)]
+fn jit_envs(scope: &mut HandleScope<'_>, frame: &Call, depth: u16) -> Option<bool> {
+    let mut envs = std::mem::take(&mut scope.jit_mut()?.envs);
+    envs.clear();
+    let mut env = frame.env;
+    for level in 0..depth {
+        if level > 0 {
+            // The link in slot 0 of the one before, as `frame_local` reads
+            // it: that one is an object of slots past its link, as
+            // `jit_locals` found.
+            env = scope.slot_of(env, 0);
+        }
+        let Some(locals) = scope.jit_locals(env, ENV_HEADER) else {
+            break;
+        };
+        envs.push(locals);
+    }
+    let resolved = envs.len() == usize::from(depth);
+    scope.jit_mut()?.envs = envs;
+    Some(resolved)
+}
+
 /// Run the compiled code of `frame`, the frame on top, which has run nothing
-/// yet (#120): answers the `pc` the loop goes on at, having charged `budget`
-/// for what ran and pushed the operands the code left, or `None` when nothing
-/// ran compiled and nothing changed. See [`crate::jit`].
+/// yet (#120): answers the `pc` the loop goes on at and how many
+/// instructions ran, having pushed the operands the code left, or `None`
+/// when nothing ran compiled and nothing changed. See [`crate::jit`].
 ///
-/// `limit` is the loop's: the budget at or below which an instruction takes
-/// the slow step, which compiled code never runs.
+/// `fuel` is how many instructions may run before the caller's next slow
+/// step, which compiled code never runs; the caller charges its budget for
+/// what ran.
 fn jit_enter(
     scope: &mut HandleScope<'_>,
     stack: &mut Stack,
     frame: &Call,
-    budget: &mut u64,
-    limit: u64,
-) -> Option<usize> {
-    // The instructions the loop would run before its next slow step: the
-    // k-th runs at `budget - k`, and the slow step is at `limit`.
-    let fuel = budget.saturating_sub(limit).saturating_sub(1);
+    fuel: u64,
+) -> Option<(usize, u64)> {
     let iseq = &*frame.iseq;
     if fuel == 0
         || frame.pc != 0
@@ -20375,35 +20401,17 @@ fn jit_enter(
     } else {
         crate::jit::Ivars::NONE
     };
-    // The scopes around this one, nearest first, as `env_local` walks them
-    // for a frame whose own locals are on the stack: a chain shorter than
-    // the code reads runs interpreted, which answers it as it always has.
-    let mut envs = std::mem::take(&mut scope.jit_mut()?.envs);
-    envs.clear();
-    let mut env = frame.env;
-    for level in 0..compiled.env_depth {
-        if level > 0 {
-            // The link in slot 0 of the one before, as `frame_local` reads
-            // it: that one is an object of slots past its link, as
-            // `jit_locals` found.
-            env = scope.slot_of(env, 0);
-        }
-        let Some(locals) = scope.jit_locals(env, ENV_HEADER) else {
-            break;
-        };
-        envs.push(locals);
+    // A chain of enclosing scopes shorter than the code reads runs
+    // interpreted, which answers it as it always has.
+    if compiled.env_depth > 0 && !jit_envs(scope, frame, compiled.env_depth)? {
+        return None;
     }
-    let resolved = envs.len() == usize::from(compiled.env_depth);
     // Code that reads constants is handed what each site answers now; code
     // that reads none is handed none, and the buffer is left alone.
     if compiled.consts {
         jit_consts(scope, frame)?;
     }
     let jit = scope.jit_mut()?;
-    jit.envs = envs;
-    if !resolved {
-        return None;
-    }
     let room = iseq.max_stack.max(1);
     if jit.scratch.len() < room {
         jit.scratch.resize(room, Value::NIL);
@@ -20418,7 +20426,7 @@ fn jit_enter(
         ran: 0,
         depth: 0,
         float_ops: u64::from(float_ops),
-        envs: if jit.envs.is_empty() {
+        envs: if compiled.env_depth == 0 {
             std::ptr::null()
         } else {
             jit.envs.as_ptr()
@@ -20459,13 +20467,12 @@ fn jit_enter(
     if compiled.ivars || compiled.env_depth > 0 || compiled.consts {
         stack.unsettle(frame.floor);
     }
-    *budget -= activation.ran;
     jit.stats.entered += 1;
     jit.stats.ran += activation.ran;
     if activation.ran == 0 {
         jit.stats.idle += 1;
     }
-    usize::try_from(pc).ok()
+    Some((usize::try_from(pc).ok()?, activation.ran))
 }
 
 /// Which [`BinOp`]s a fixnum on the left (`which` 0) or a Float (`which` 1)
@@ -21670,6 +21677,7 @@ fn run_calls(
         stretch_first: false,
         root_limit: calls.root_limit,
         masks: Masks::NONE,
+        jit: calls.jit,
     };
     // Each flavour of the loop runs until a frame of the other flavour is
     // reached, and hands over to it there.
@@ -21717,6 +21725,8 @@ struct CallsState {
     /// What the stretches have worked out about the operators, for the
     /// next one: see [`Masks`].
     masks: Masks,
+    /// See [`LightCalls::jit`].
+    jit: bool,
 }
 
 impl CallsState {
@@ -21937,6 +21947,25 @@ fn calls_loop<const MORE: bool>(
         }
         ran += 1;
         let top = frames.len() - 1;
+        // A frame just pushed runs its compiled code first, when a JIT is
+        // installed (#931), as in `run`'s frame-change block: on the fuel
+        // left before `room`, so it never runs past the slow step `run`
+        // takes next, and on from where it bailed. Ahead of the flavour
+        // check, so a body of either flavour runs compiled, and a switch
+        // carries on from where it bailed; `at` is asked first, so the
+        // JIT-off loop pays one compare for each frame it pushes.
+        if at == 0
+            && state.jit
+            && let Some((pc, done)) =
+                jit_enter(scope, stack, &frames[top], room.saturating_sub(ran))
+        {
+            at = pc;
+            ran += done;
+            if ran >= room {
+                insn = frames[top].iseq.insns[at];
+                continue;
+            }
+        }
         // A Float operator run above may have just made this frame's
         // stretches `more_stretch`'s; a call or a return may have reached a
         // frame of the other flavour.
@@ -22128,6 +22157,9 @@ struct LightCalls<'a> {
     root_limit: usize,
     /// The frame ids [`send_simple`] numbers frames from.
     ids: &'a mut u64,
+    /// Whether a JIT is installed: a frame pushed here runs its compiled
+    /// code first, as one [`run`] pushes does in its frame-change block.
+    jit: bool,
 }
 
 /// The operand stack for [`light_step`]: its length and capacity held here
@@ -33195,6 +33227,20 @@ mod jit_tests {
     use super::*;
     use crate::jit::{Activation, Compiled, Compiler, Entry};
 
+    /// `jit_enter` as `run`'s frame-change block calls it, with a `limit`
+    /// of 0: on the fuel `budget` leaves before the slow step, charging it
+    /// for what ran.
+    fn enter(
+        scope: &mut HandleScope<'_>,
+        stack: &mut Stack,
+        call: &Call,
+        budget: &mut u64,
+    ) -> Option<usize> {
+        let (pc, ran) = jit_enter(scope, stack, call, budget.saturating_sub(1))?;
+        *budget -= ran;
+        Some(pc)
+    }
+
     /// `a = b; [a, a + b]`'s first three instructions, as compiled code
     /// would run them: reads both locals, writes one, leaves one operand,
     /// and bails at the fourth.
@@ -33292,47 +33338,29 @@ mod jit_tests {
 
         // No JIT installed: nothing runs.
         let mut budget = 100;
-        assert_eq!(
-            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
-            None
-        );
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), None);
 
         scope.set_jit(compiles);
         // No fuel: the next instruction is the loop's slow step.
         let mut budget = 1;
-        assert_eq!(
-            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
-            None
-        );
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), None);
         assert_eq!(scope.jit_stats().unwrap().compiled, 0, "not even compiled");
 
         let mut budget = 100;
-        assert_eq!(
-            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
-            Some(3)
-        );
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), Some(3));
         assert_eq!(&stack[..], &[int(2), int(2), int(2)]);
         assert_eq!(budget, 97);
         let stats = scope.jit_stats().unwrap();
         assert_eq!((stats.compiled, stats.entered, stats.ran), (1, 1, 3));
 
         // Not a frame that has run nothing: its operands are not empty.
-        assert_eq!(
-            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
-            None
-        );
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), None);
 
         // A body the backend declines is asked about once.
         scope.set_jit(declines);
         stack.truncate(2);
-        assert_eq!(
-            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
-            None
-        );
-        assert_eq!(
-            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
-            None
-        );
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), None);
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), None);
         let stats = scope.jit_stats().unwrap();
         assert_eq!((stats.compiled, stats.declined, stats.entered), (0, 1, 0));
         assert_eq!(budget, 97);
@@ -33414,10 +33442,7 @@ mod jit_tests {
         stack.push(Value::NIL);
         stack.settle();
         let mut budget = 100;
-        assert_eq!(
-            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
-            Some(1)
-        );
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), Some(1));
         assert_eq!(&stack[..], &[int(7), int(7)]);
         // The local the code wrote is rooted again with the operand.
         assert_eq!(stack.fresh(), &[int(7), int(7)]);
@@ -33429,10 +33454,7 @@ mod jit_tests {
         // A chain shorter than the code reads: nothing runs compiled.
         call.env = scope.get(far_handle);
         stack.truncate(1);
-        assert_eq!(
-            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
-            None
-        );
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), None);
         assert_eq!(budget, 98);
     }
 
@@ -33497,10 +33519,7 @@ mod jit_tests {
 
         // An empty cache: the code bails at the read, having run nothing.
         let mut budget = 100;
-        assert_eq!(
-            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
-            Some(0)
-        );
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), Some(0));
         assert_eq!(&stack[..], &[Value::NIL]);
         assert_eq!(budget, 100);
 
@@ -33517,10 +33536,7 @@ mod jit_tests {
                 value: object,
             },
         );
-        assert_eq!(
-            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
-            Some(3)
-        );
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), Some(3));
         assert_eq!(&stack[..], &[object, object]);
         assert_eq!(budget, 97);
         // The local the code wrote is rooted again with the operand.

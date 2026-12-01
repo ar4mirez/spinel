@@ -37,6 +37,10 @@ pub fn factory() -> Option<Box<dyn Compiler>> {
     Backend::new().map(|backend| Box::new(backend) as Box<dyn Compiler>)
 }
 
+/// The fewest instructions a body's compiled code must perform for the body
+/// to be compiled: see [`Backend::compile`].
+const MIN_LOWERED: usize = 2;
+
 /// One heap's code generator and the code it made, which lives as long as
 /// it does.
 struct Backend {
@@ -61,6 +65,16 @@ impl Backend {
         flags.set("use_colocated_libcalls", "false").ok()?;
         flags.set("is_pic", "false").ok()?;
         flags.set("opt_level", "speed").ok()?;
+        // The IR verifier checks what `codegen` writes after every pass, which
+        // was roughly 30% of each body's compile time (#931); every body is
+        // compiled on first entry, so that is paid across the whole program.
+        // Debug builds, which the tests run, keep it.
+        let verify = if cfg!(debug_assertions) {
+            "true"
+        } else {
+            "false"
+        };
+        flags.set("enable_verifier", verify).ok()?;
         let isa = cranelift_native::builder()
             .ok()?
             .finish(settings::Flags::new(flags))
@@ -82,6 +96,12 @@ impl Backend {
 impl Compiler for Backend {
     fn compile(&mut self, iseq: &Iseq) -> Option<Compiled> {
         let plan = lower::plan(iseq)?;
+        // Code that can run one instruction before it bails costs its entry
+        // to save the interpreter that one instruction: the interpreter
+        // runs such a body (#931).
+        if plan.lowered() < MIN_LOWERED {
+            return None;
+        }
         let module = self.module.as_mut()?;
         let signature = codegen::signature(module.isa().default_call_conv());
         let id = module.declare_anonymous_function(&signature).ok()?;
