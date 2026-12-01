@@ -32,11 +32,14 @@
 #
 # The runs go round in turns — every program in every mode, then again — and
 # the median of RUNS is kept, so a burst of load lands on every mode rather
-# than on one. Each run is pinned to one CPU with address randomisation off
+# than on one. How far one program's readings in one mode moved from round to
+# round is written beside them, as the median over every program and mode of
+# the range of its rounds against their median: a gap between two modes
+# smaller than that is noise. Each run is pinned to one CPU with address randomisation off
 # and its memory capped, where this machine has the tools, as
 # `scripts/bench.sh --yjit-bench` does. The header says how many CPUs the
-# machine has and its 1-minute load average before and after, so a reading
-# taken under load is marked as one.
+# machine has and its 1-minute load average before, during (at the start of
+# each round) and after, so a reading taken under load is marked as one.
 #
 # Numbers live in `bench/` (docs/roadmap.md, rule 7): results.tsv is written
 # here and the tables are rendered from it, so neither is ever typed.
@@ -81,6 +84,7 @@ render() {
     $1 == "baseline" { baseline = $2 }
     $1 == "machine" { machine = $2 }
     $1 == "runs" { runs = $2 }
+    $1 == "spread" { spread = $2 }
     $1 == "modes" { for (i = 2; i <= NF; i++) mode[++modes] = $i }
     $1 == want {
       if (!($2 in seen)) { seen[$2] = 1; name[++n] = $2 }
@@ -91,6 +95,10 @@ render() {
       if (baseline != "") line = line ", beside " baseline
       print line ". " toupper(substr(runs, 1, 1)) substr(runs, 2) "; " machine "."
       print ""
+      if (spread != "") {
+        print "From round to round, one program in one mode moved by a median of " spread " of its own time, so a gap between two modes smaller than that is noise."
+        print ""
+      }
       if (want == "yjit") {
         print "Each cell is the first iteration, then the median of the five after it, in milliseconds."
       } else {
@@ -246,11 +254,13 @@ rev="$(git -C "$repo_root" rev-parse --short HEAD)"
 # Only the engine decides the numbers; an edit under bench/ does not.
 git -C "$repo_root" diff --quiet HEAD -- crates core lib stdlib || rev="$rev with local changes"
 before="$(load)"
+during=()
 work="$(mktemp -d "${TMPDIR:-/tmp}/spinel-bench-jit.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 mapfile -t list < <(programs)
 for round in $(seq "$runs"); do
-  echo "== round $round of $runs (load $(load))" >&2
+  during+=("$(load)")
+  echo "== round $round of $runs (load ${during[${#during[@]} - 1]})" >&2
   for entry in "${list[@]}"; do
     IFS=$'\t' read -r kind name path <<< "$entry"
     line="   $name:"
@@ -269,6 +279,26 @@ median() {
   LC_ALL=C sort -n | LC_ALL=C awk '{ v[NR] = $1 } END { printf "%.1f", NR % 2 ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2 }'
 }
 
+# How far apart a program's rounds were in one mode, as a percentage of their
+# median, for the reading the table shows (steady for a yjit-bench program,
+# whole for a `bench/*.rb`): the median of that over every program and mode.
+spread="$(
+  for entry in "${list[@]}"; do
+    IFS=$'\t' read -r kind name path <<< "$entry"
+    for i in "${!modes[@]}"; do
+      cut -f2 "$work/$kind.$name.$i" | LC_ALL=C sort -n | LC_ALL=C awk '
+        { v[NR] = $1 }
+        END {
+          if (NR < 2) exit
+          m = NR % 2 ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2
+          if (m > 0) printf "%.1f\n", (v[NR] - v[1]) / m * 100
+        }'
+    done
+  done | median
+)"
+lowest="$(printf '%s\n' "${during[@]}" | LC_ALL=C sort -n | head -1)"
+highest="$(printf '%s\n' "${during[@]}" | LC_ALL=C sort -n | tail -1)"
+
 baseline_name=""
 if [[ -n "$baseline" ]]; then
   baseline_name="\`baseline\`, ${BASELINE_NAME:-$(basename "$baseline")} with its JIT off"
@@ -277,8 +307,10 @@ fi
   echo "# Written by bench/jit.sh. Medians in milliseconds; do not edit."
   printf 'spinel\t%s\n' "$rev"
   [[ -n "$baseline_name" ]] && printf 'baseline\t%s\n' "$baseline_name"
-  printf 'machine\t%s CPUs, 1-minute load average %s before and %s after\n' "$(cpus)" "$before" "$after"
+  printf 'machine\t%s CPUs, 1-minute load average %s before, %s to %s at the start of each round, and %s after\n' \
+    "$(cpus)" "$before" "$lowest" "$highest" "$after"
   printf 'runs\tthe median of %s runs each, taken in turns%s\n' "$runs" "$pinning"
+  [[ "$runs" -gt 1 && -n "$spread" ]] && printf 'spread\t%s%%\n' "$spread"
   printf 'modes'; printf '\t%s' "${modes[@]}"; printf '\n'
   printf '#\tkind\tprogram\tmode\tfirst\tsteady\n'
   for entry in "${list[@]}"; do
