@@ -1,5 +1,7 @@
 //! The JIT against the interpreter (#120): the same programs, run once with
-//! no JIT and once with it forced on, must answer the same.
+//! no JIT and once with it forced on, must answer the same; and tiered
+//! (#121), at thresholds that leave each body interpreted for its first
+//! entries and compiled after, the same again.
 //!
 //! The interpreter is the reference, so nothing here says what a program
 //! answers, only that the two agree. What each case adds is a path through
@@ -13,9 +15,28 @@
 use spinel_vm::jit::Stats;
 use spinel_vm::{Heap, compile, interp};
 
+/// How a run installs the JIT.
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    Off,
+    Force,
+    /// Compiling a body on this entry.
+    Tiered(u32),
+}
+
 /// What `source` answers, rendered, with the JIT forced on or not, and what
 /// the JIT did.
 fn run(source: &str, jit: bool, budget: Option<u64>) -> (Result<String, String>, Option<Stats>) {
+    run_in(source, if jit { Mode::Force } else { Mode::Off }, budget)
+}
+
+/// What `source` answers, rendered, with the JIT installed as `mode` says,
+/// and what the JIT did.
+fn run_in(
+    source: &str,
+    mode: Mode,
+    budget: Option<u64>,
+) -> (Result<String, String>, Option<Stats>) {
     let parsed = spinel_parse::parse_file("(differential)", source.as_bytes());
     assert!(parsed.errors.is_empty(), "{source:?}: {:?}", parsed.errors);
     let iseq = compile::program(&parsed.program).expect("compiles");
@@ -23,8 +44,10 @@ fn run(source: &str, jit: bool, budget: Option<u64>) -> (Result<String, String>,
     let mut scope = heap.scope();
     scope.bootstrap();
     spinel_core::boot(&mut scope);
-    if jit {
-        spinel_jit::install(&mut scope);
+    match mode {
+        Mode::Off => {}
+        Mode::Force => spinel_jit::install(&mut scope),
+        Mode::Tiered(threshold) => spinel_jit::install_tiered(&mut scope, threshold),
     }
     if let Some(budget) = budget {
         scope.set_budget(Some(budget));
@@ -485,6 +508,25 @@ fn a_constant_compiled_code_stores_in_a_local_outlives_a_collection() {
 /// methods each calls, compiled on first entry.
 #[test]
 fn the_eval_table_answers_the_same_with_the_jit_forced() {
+    eval_table(Mode::Force);
+}
+
+/// The same table tiered at a threshold of 1, which is forced by another
+/// door.
+#[test]
+fn the_eval_table_answers_the_same_tiered_at_1() {
+    eval_table(Mode::Tiered(1));
+}
+
+/// And at 2, where every body runs interpreted once and is compiled on its
+/// second entry: each of a row's bodies that is entered twice meets its
+/// code mid-program.
+#[test]
+fn the_eval_table_answers_the_same_tiered_at_2() {
+    eval_table(Mode::Tiered(2));
+}
+
+fn eval_table(mode: Mode) {
     const TABLE: &str = include_str!("../../spinel-vm/tests/eval.txt");
     let mut checked = 0;
     let mut ran = 0;
@@ -496,11 +538,11 @@ fn the_eval_table_answers_the_same_with_the_jit_forced() {
         }
         let (source, want) = line.split_once("  #=> ").expect("a measured row");
         checked += 1;
-        let (got, stats) = run(source, true, None);
+        let (got, stats) = run_in(source, mode, None);
         ran += stats.expect("installed").ran;
         if got.as_deref() != Ok(want) {
             wrong.push(format!(
-                "eval.txt:{}: {source}\n  ruby: {want}\n  jit:  {got:?}",
+                "eval.txt:{}: {source}\n  ruby: {want}\n  jit ({mode:?}):  {got:?}",
                 index + 1
             ));
         }
@@ -509,6 +551,96 @@ fn the_eval_table_answers_the_same_with_the_jit_forced() {
     assert!(checked > 1_500, "the table lost its rows: {checked}");
     assert!(
         ran > 100_000,
-        "compiled code barely ran: {ran} instructions"
+        "compiled code barely ran ({mode:?}): {ran} instructions"
     );
+}
+
+/// Programs that each reach compiled code a different way, tiered at
+/// thresholds from 2 up: each answers as the interpreter does, and the
+/// higher the threshold, the more entries ran interpreted.
+#[test]
+fn tiered_thresholds_answer_as_the_interpreter_does() {
+    let programs = [
+        format!("{FIB}fib(15)"),
+        format!("{COUNT}[count(10), count(10_000), count(3)]"),
+        "def inc(a) = a + 1\n(1..50).map { |i| inc(i == 40 ? 4611686018427387903 : i) }".to_owned(),
+        "def add(a, b) = a + b\n[1, 'a', 1.5, [1]].flat_map { |x| 20.times.map { add(x, x) } }.uniq"
+            .to_owned(),
+        "def plus(a) = a + 1\nbefore = 10.times.map { plus(1) }\n\
+         class Integer\n  def +(other) = 42\nend\n[before, 10.times.map { plus(1) }]"
+            .to_owned(),
+        "K = 5\nclass Node\n  def initialize(l, r)\n    @l = l\n    @r = r\n  end\n\
+         def check = @l ? K + @l.check + @r.check : 1\nend\n\
+         def make(d) = d == 0 ? Node.new(nil, nil) : Node.new(make(d - 1), make(d - 1))\n\
+         [make(6).check, make(6).check]"
+            .to_owned(),
+    ];
+    for source in &programs {
+        let (expected, _) = run_in(source, Mode::Off, None);
+        let mut cold_before = 0;
+        for threshold in [2, 3, 10, 100] {
+            let (got, stats) = run_in(source, Mode::Tiered(threshold), None);
+            assert_eq!(got, expected, "threshold {threshold}: {source}");
+            let stats = stats.expect("installed");
+            assert!(
+                stats.cold >= cold_before,
+                "threshold {threshold} ran fewer entries interpreted than a lower one: {source}\n{stats:?}"
+            );
+            cold_before = stats.cold;
+        }
+    }
+    // `fib(15)` enters `fib` 1,973 times: interpreted for the first nine,
+    // compiled on the tenth, and entered compiled for each of the rest.
+    let (_, forced) = run_in(&format!("{FIB}fib(15)"), Mode::Force, None);
+    let (_, tiered) = run_in(&format!("{FIB}fib(15)"), Mode::Tiered(10), None);
+    let (forced, tiered) = (forced.unwrap(), tiered.unwrap());
+    assert_eq!(forced.entered, 1_973, "{forced:?}");
+    assert_eq!(
+        (tiered.compiled, tiered.cold, tiered.entered),
+        (1, 9, 1_964),
+        "{tiered:?}"
+    );
+    // A body entered fewer times than the threshold is never compiled.
+    let (_, never) = run_in("def f(a) = a + 1\n[f(1), f(2)]", Mode::Tiered(1_000), None);
+    let never = never.unwrap();
+    assert_eq!((never.compiled, never.entered), (0, 0), "{never:?}");
+}
+
+/// The fewest instructions a program needs is the same tiered as
+/// interpreted: entries before the threshold run interpreted and charge as
+/// they always did, and those after run compiled and charge the same.
+#[test]
+fn tiered_code_charges_the_budget_instruction_for_instruction() {
+    for source in [
+        format!("{FIB}fib(12)"),
+        format!("{COUNT}5.times {{ count(300) }}"),
+    ] {
+        let passes = |mode: Mode, budget: u64| run_in(&source, mode, Some(budget)).0.is_ok();
+        let (mut low, mut high) = (1u64, 1_000_000u64);
+        assert!(passes(Mode::Off, high));
+        while low < high {
+            let middle = u64::midpoint(low, high);
+            if passes(Mode::Off, middle) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        for threshold in [2, 3] {
+            let mode = Mode::Tiered(threshold);
+            assert!(
+                passes(mode, low),
+                "{source}\n{mode:?} needs more than {low}"
+            );
+            assert!(
+                !passes(mode, low - 1),
+                "{source}\n{mode:?} ran in fewer than {low}"
+            );
+            let (_, stats) = run_in(&source, mode, Some(low));
+            assert!(
+                stats.unwrap().ran > 0,
+                "{source}\n{mode:?} ran nothing compiled"
+            );
+        }
+    }
 }

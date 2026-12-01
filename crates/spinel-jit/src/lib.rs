@@ -8,8 +8,10 @@
 //! "JIT", and [`spinel_vm::jit`] for the boundary.
 //!
 //! [`lower`] decides what each instruction becomes and [`codegen`] writes it
-//! as Cranelift IR. [`install`] gives a heap the backend, which compiles each
-//! body the first time a frame of it is entered.
+//! as Cranelift IR. [`install_tiered`] gives a heap the backend, which
+//! compiles each body once frames of it have been entered a threshold's
+//! number of times (#121), and [`install`] the same at a threshold of 1,
+//! every body on its first entry.
 
 pub mod codegen;
 pub mod lower;
@@ -28,6 +30,19 @@ use spinel_vm::jit::{Compiled, Compiler, Entry};
 /// time a frame of it is entered. A new Ractor's heap gets one of its own.
 pub fn install(scope: &mut HandleScope<'_>) {
     scope.set_jit(factory);
+}
+
+/// The threshold `SPINEL_JIT=tiered` compiles at when `SPINEL_JIT_THRESHOLD`
+/// does not say: a body's 30th entry, YJIT's default call threshold.
+/// `bench/README.md` has what each threshold measured to cost and save.
+pub const DEFAULT_THRESHOLD: u32 = 30;
+
+/// Give `scope`'s heap the JIT, tiered: a body is compiled on the
+/// `threshold`-th time a frame of it is entered, and runs interpreted
+/// before that. A new Ractor's heap gets one of its own, at the same
+/// threshold. A threshold of 1 is [`install`]'s.
+pub fn install_tiered(scope: &mut HandleScope<'_>, threshold: u32) {
+    scope.set_jit_tiered(factory, threshold);
 }
 
 /// The backend for one heap, or `None` when this host has no Cranelift code

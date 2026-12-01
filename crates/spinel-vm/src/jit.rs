@@ -6,8 +6,20 @@
 //! [`HandleScope::set_jit`]), and the per-heap table of what it made. The
 //! loop runs it from `interp::jit_enter`. The backend itself is `spinel-jit`,
 //! which this crate does not depend on, as it does not depend on Prism:
-//! `spinel run` installs it when `SPINEL_JIT=force` is set (`docs/engine.md`,
-//! "JIT").
+//! `spinel run` installs it when `SPINEL_JIT` is `tiered` or `force`
+//! (`docs/engine.md`, "JIT").
+//!
+//! # The threshold
+//!
+//! A body is compiled on its `threshold`-th entry, and the entries before it
+//! run interpreted (#121): counted per body, in the same table that then
+//! holds its code, so a body pays one lookup an entry before it is compiled
+//! as after. A threshold of 1 compiles every body on its first entry, which
+//! is what `SPINEL_JIT=force` asks for. Only entries are counted, not a
+//! loop's back edges: compiled code is entered only at a body's first
+//! instruction (#122), so a hot loop in a body entered once has nothing to
+//! be promoted into until the body's next entry, which the entry count
+//! already sees.
 //!
 //! # The one way out
 //!
@@ -225,17 +237,32 @@ pub struct Stats {
     /// Entries that ran nothing: out of fuel, or bailing at the first
     /// instruction on its operands.
     pub idle: u64,
+    /// Entries of a body not yet entered its threshold's number of times,
+    /// which ran interpreted.
+    pub cold: u64,
+}
+
+/// What a heap's JIT knows of one body.
+#[derive(Debug, Clone, Copy)]
+enum Body {
+    /// Entered this many times, fewer than the threshold: not compiled yet.
+    Cold(u32),
+    /// Compiled: its code, or `None` when there was nothing to run compiled.
+    Done(Option<Compiled>),
 }
 
 /// A heap's JIT: its backend, and the code it made for each body.
 pub(crate) struct Jit {
     factory: Factory,
+    /// The entry a body is compiled on, from 1: see the module's comment.
+    threshold: u32,
     /// `None` until the first compile, and if the factory made none.
     compiler: Option<Box<dyn Compiler>>,
     started: bool,
     /// By the body's call-cache base, which is unique to it in this heap
-    /// (`CallCaches::enter`): `None` for a body compiled to nothing.
-    code: ByBase<Option<Compiled>>,
+    /// (`CallCaches::enter`): how often it has been entered, until it is
+    /// compiled, and then its code.
+    code: ByBase<Body>,
     /// By the same base, for a body whose code reads constants: the name
     /// each of its constant sites reads, as an index into
     /// [`Iseq::symbols`], so that a site whose name has an autoload can be
@@ -251,9 +278,12 @@ pub(crate) struct Jit {
 }
 
 impl Jit {
-    pub(crate) fn new(factory: Factory) -> Jit {
+    /// A JIT that compiles a body on its `threshold`-th entry; 0 is read
+    /// as 1, the first.
+    pub(crate) fn new(factory: Factory, threshold: u32) -> Jit {
         Jit {
             factory,
+            threshold: threshold.max(1),
             compiler: None,
             started: false,
             code: ByBase::default(),
@@ -265,9 +295,10 @@ impl Jit {
         }
     }
 
-    /// The same backend, for a new Ractor's heap, with nothing compiled.
+    /// The same backend and threshold, for a new Ractor's heap, with
+    /// nothing counted or compiled.
     pub(crate) fn fresh(&self) -> Jit {
-        Jit::new(self.factory)
+        Jit::new(self.factory, self.threshold)
     }
 
     pub(crate) fn stats(&self) -> Stats {
@@ -281,10 +312,24 @@ impl Jit {
         self.const_names.get(&base).map_or(&[], |names| &names[..])
     }
 
-    /// The body's code, compiling it the first time it is asked for.
+    /// The body's code, compiling it on its `threshold`-th entry: each call
+    /// is one entry, and answers `None` until then.
     pub(crate) fn entry(&mut self, base: u32, iseq: &Iseq) -> Option<Compiled> {
-        if let Some(&known) = self.code.get(&base) {
-            return known;
+        match self.code.get_mut(&base) {
+            Some(Body::Done(known)) => return *known,
+            Some(Body::Cold(entries)) => {
+                *entries += 1;
+                if *entries < self.threshold {
+                    self.stats.cold += 1;
+                    return None;
+                }
+            }
+            None if self.threshold > 1 => {
+                self.code.insert(base, Body::Cold(1));
+                self.stats.cold += 1;
+                return None;
+            }
+            None => {}
         }
         if !self.started {
             self.started = true;
@@ -309,7 +354,7 @@ impl Jit {
             }
             self.const_names.insert(base, names);
         }
-        self.code.insert(base, entry);
+        self.code.insert(base, Body::Done(entry));
         entry
     }
 }

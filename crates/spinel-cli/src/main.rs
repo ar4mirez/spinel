@@ -1700,6 +1700,32 @@ fn gem_prelude(features: ruby_args::GemFeatures) -> String {
     code
 }
 
+/// The entry on which `SPINEL_JIT=tiered` compiles a body (#121):
+/// `SPINEL_JIT_THRESHOLD`, a whole number from 1, or
+/// [`spinel_jit::DEFAULT_THRESHOLD`] when it is unset. Anything else is
+/// warned about and the default used, so a mistyped threshold still runs
+/// the program.
+fn jit_threshold() -> u32 {
+    let Some(raw) = std::env::var_os("SPINEL_JIT_THRESHOLD") else {
+        return spinel_jit::DEFAULT_THRESHOLD;
+    };
+    match raw
+        .to_str()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+    {
+        Some(threshold) if threshold >= 1 => threshold,
+        _ => {
+            eprintln!(
+                "spinel: warning: SPINEL_JIT_THRESHOLD={} is not a whole number from 1 to {}; using the default, {}",
+                raw.to_string_lossy(),
+                u32::MAX,
+                spinel_jit::DEFAULT_THRESHOLD
+            );
+            spinel_jit::DEFAULT_THRESHOLD
+        }
+    }
+}
+
 /// The vendored standard library on `$LOAD_PATH`, last, as CRuby has its
 /// `rubylibdir` (and `RbConfig` says so, as `bundled_gems.rb` reads it),
 /// with `RbConfig`'s `sitelibdir` before it as CRuby has that: RubyGems puts
@@ -1776,12 +1802,15 @@ fn run_program(
     scope.set_argv(&path.to_string_lossy(), args);
     scope.set_budget(None);
     spinel_core::boot(&mut scope);
-    // `SPINEL_JIT=force` (#120): from here on every body is compiled the
-    // first time it runs, the core library's methods too. No threshold and
-    // no `--jit` yet: those are #121's. Unset, nothing is compiled and
-    // nothing changes.
-    if std::env::var_os("SPINEL_JIT").is_some_and(|mode| mode == "force") {
-        spinel_jit::install(&mut scope);
+    // The JIT, after the core library has booted (`docs/engine.md`, "JIT").
+    // `SPINEL_JIT=tiered` compiles a body once it has been entered
+    // `SPINEL_JIT_THRESHOLD` times (#121), `SPINEL_JIT=force` every body the
+    // first time it runs (#120), the core library's methods too. Anything
+    // else, or unset, compiles nothing and changes nothing.
+    match std::env::var_os("SPINEL_JIT") {
+        Some(mode) if mode == "force" => spinel_jit::install(&mut scope),
+        Some(mode) if mode == "tiered" => spinel_jit::install_tiered(&mut scope, jit_threshold()),
+        _ => {}
     }
     spinel_vm::signal::install_ruby_defaults();
     scope.set_frozen_string_literal(frozen_string_literal);

@@ -33366,6 +33366,71 @@ mod jit_tests {
         assert_eq!(budget, 97);
     }
 
+    /// Tiered (#121): a body runs interpreted on its first `threshold - 1`
+    /// entries, is compiled on the next and entered from then on; an entry
+    /// that cannot run compiled, for want of fuel, is not counted; and a
+    /// new Ractor's heap counts its own entries at the same threshold.
+    #[test]
+    fn a_body_is_compiled_on_its_thresholds_entry_under_miri() {
+        let body = Arc::new(Iseq {
+            name: "body".into(),
+            insns: vec![
+                Insn::GetLocal(1, 0),
+                Insn::Dup,
+                Insn::SetLocal(0, 0),
+                Insn::Leave,
+            ],
+            locals: vec!["a".into(), "b".into()],
+            max_stack: 2,
+            ..Iseq::default()
+        });
+        let mut heap = Heap::new();
+        let mut scope = heap.scope();
+        scope.bootstrap();
+        let (base, entered) = scope.call_caches_mut().enter(&body);
+        let int = |n| Value::fixnum(n).unwrap();
+        let call = frame(entered, base, 2);
+        let mut stack = Stack::with_capacity(4);
+        stack.push(int(1));
+        stack.push(int(2));
+
+        scope.set_jit_tiered(compiles, 3);
+        let mut budget = 100;
+        for cold in 1..=2 {
+            assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), None);
+            // Nothing ran, so the next entry is again one that ran nothing.
+            let stats = scope.jit_stats().unwrap();
+            assert_eq!((stats.compiled, stats.cold, stats.entered), (0, cold, 0));
+            // Out of fuel is not an entry.
+            let mut empty = 1;
+            assert_eq!(enter(&mut scope, &mut stack, &call, &mut empty), None);
+        }
+        assert_eq!(&stack[..], &[int(1), int(2)]);
+        assert_eq!(budget, 100, "a cold entry runs nothing compiled");
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), Some(3));
+        assert_eq!(&stack[..], &[int(2), int(2), int(2)]);
+        assert_eq!(budget, 97);
+        let stats = scope.jit_stats().unwrap();
+        assert_eq!((stats.compiled, stats.cold, stats.entered), (1, 2, 1));
+        stack.truncate(2);
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), Some(3));
+        let stats = scope.jit_stats().unwrap();
+        assert_eq!((stats.compiled, stats.cold, stats.entered), (1, 2, 2));
+
+        // The threshold carries to a fresh table, which counts from zero.
+        let fresh = scope.jit_ref().unwrap().fresh();
+        *scope.jit_mut().unwrap() = fresh;
+        stack.truncate(2);
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), None);
+        assert_eq!(scope.jit_stats().unwrap().cold, 1);
+
+        // A threshold of 0 is read as 1: compiled on the first entry.
+        scope.set_jit_tiered(compiles, 0);
+        assert_eq!(enter(&mut scope, &mut stack, &call, &mut budget), Some(3));
+        let stats = scope.jit_stats().unwrap();
+        assert_eq!((stats.compiled, stats.cold), (1, 0));
+    }
+
     /// What compiled code makes of the scope two out and of `self`'s `@a`,
     /// read and written through what `jit_enter` resolved: the outer
     /// local's value goes to `@a` and `@a`'s to the outer local, each where

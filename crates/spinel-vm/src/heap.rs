@@ -3047,10 +3047,19 @@ impl<'h> HandleScope<'h> {
 
     /// Compile every body this heap runs from now on, on its first entry,
     /// with the backend `factory` makes (#120), and a new Ractor's heap with
-    /// one of its own. There is no threshold yet: installing it is forcing
-    /// it.
+    /// one of its own: the JIT forced on, [`HandleScope::set_jit_tiered`]
+    /// with a threshold of 1.
     pub fn set_jit(&mut self, factory: crate::jit::Factory) {
-        self.heap.jit = Some(Box::new(crate::jit::Jit::new(factory)));
+        self.set_jit_tiered(factory, 1);
+    }
+
+    /// Compile each body this heap runs from now on once it has been
+    /// entered `threshold` times, on that entry, with the backend `factory`
+    /// makes (#121); the entries before it run interpreted. A new Ractor's
+    /// heap gets the same threshold and counts its own entries. A threshold
+    /// of 0 is read as 1.
+    pub fn set_jit_tiered(&mut self, factory: crate::jit::Factory, threshold: u32) {
+        self.heap.jit = Some(Box::new(crate::jit::Jit::new(factory, threshold)));
     }
 
     /// What the JIT has done in this heap, or `None` when none is installed.
