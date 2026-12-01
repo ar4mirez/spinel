@@ -12,7 +12,7 @@
 //! # The one way out
 //!
 //! Compiled code never leaves its frame, calls, allocates, raises or roots
-//! anything. It runs the body from its first instruction for as long as each
+//! anything. It runs the body from where it is entered for as long as each
 //! instruction is one it lowers and its operands are ones it answers, then
 //! *bails out*: it writes the operand stack it holds to
 //! [`Activation::operands`] and answers the `pc` of the first instruction it
@@ -20,23 +20,52 @@
 //! exactly as it would have had them. `Leave` and `Return` are bail-outs too,
 //! so every rule about leaving a frame stays the interpreter's.
 //!
+//! # Calls, and coming back after them
+//!
+//! The interpreter never recurses, so compiled code cannot run a callee and
+//! wait for its answer. A call — `Send`, `Yield`, `Super` — is a bail-out
+//! like any other: the loop makes it as it makes every call, through the
+//! site's call plan and inline cache when they hold a plain Ruby method for
+//! the receiver, and through its general dispatch when any of their guards
+//! misses. What is compiled is what comes after: the instruction after a
+//! call is a *continuation*, a second way into the same code. When the
+//! callee's frame leaves and the caller's is on top again, the loop's
+//! frame-change block enters the caller's code there, as it enters a fresh
+//! frame's at its first instruction, handing it the `pc` the frame is at
+//! ([`Activation::entry`]) and the operands above its locals. Code that has
+//! no entry at that `pc` for that many operands answers [`DECLINED`] and
+//! changes nothing.
+//!
+//! Entering there needs no stack map and no deoptimization: while the callee
+//! ran, everything of the caller's was on the interpreter's own stack, rooted
+//! as it always is, and the code is entered only from the state the bytecode
+//! itself has at that `pc`, whatever brought the frame there — a return, a
+//! `break` out of a block, a `rescue` landing, another thread's or fiber's
+//! turn ending. A call answered without a frame change, as a native's is,
+//! never comes back through that block: the rest of the body runs
+//! interpreted, which is the bail-out for a call the guards turned down.
+//!
+//! # What compiled code holds
+//!
 //! Since nothing in compiled code can collect, the values it moves between
 //! the frame's locals, the enclosing scopes' locals, `self`'s instance
-//! variables and its operand stack stay valid while it runs: each is an
-//! immediate, the frame's `self`, or a value one of those held on entry.
-//! Afterwards a local may hold the only reference to a value read from
-//! `self`'s instance variables or an enclosing scope, the place it came from
-//! having been overwritten, and no handle names it; so after code that reads
-//! either, `jit_enter` has the loop root the frame's locals again, as it
-//! roots the operands the code left, before the next instruction can
-//! collect.
+//! variables, the constants its sites' caches hold and its operand stack
+//! stay valid while it runs: each is an immediate, the frame's `self`, or a
+//! value one of those held on entry. Afterwards a local may hold the only
+//! reference to a value read from `self`'s instance variables, an enclosing
+//! scope or a constant, the place it came from having been overwritten, and
+//! no handle names it; so after code that reads any of them, `jit_enter` has
+//! the loop root the frame's locals again, as it roots the operands the code
+//! left, before the next instruction can collect.
 //!
 //! What compiled code reads beyond the frame, `jit_enter` resolves for it on
 //! entry with the heap's own accessors, as [`Compiled`] asks: the enclosing
-//! scopes' locals ([`Activation::envs`]) and `self`'s instance variables
-//! beside the frame's sites' caches ([`Activation::ivars`]). So the heap's
-//! layout stays this crate's, and compiled code indexes only memory whose
-//! length it is handed, bailing out where the interpreter would look further.
+//! scopes' locals ([`Activation::envs`]), `self`'s instance variables
+//! beside the frame's sites' caches ([`Activation::ivars`]) and what the
+//! frame's constant sites' caches answer now ([`Activation::consts`]). So
+//! the heap's layout stays this crate's, and compiled code indexes only
+//! memory whose length it is handed, bailing out where the interpreter would
+//! look further.
 //!
 //! # The budget
 //!
@@ -52,7 +81,7 @@
 
 use std::collections::HashMap;
 
-use crate::bytecode::Iseq;
+use crate::bytecode::{Insn, Iseq};
 use crate::value::Value;
 
 /// What compiled code reads and writes, at the offsets `repr(C)` gives it.
@@ -63,12 +92,14 @@ use crate::value::Value;
 #[derive(Debug)]
 pub struct Activation {
     /// The frame's locals, [`Iseq::locals`]`.len()` of them: read, and
-    /// written only with a value from a local, an enclosing scope's local,
-    /// [`Activation::receiver`], an instance variable of it, or an
-    /// immediate. `jit_enter` roots them again after code that reads an
-    /// enclosing scope or an instance variable.
+    /// written only with a value from a local, an operand the frame had on
+    /// entry, an enclosing scope's local, [`Activation::receiver`], an
+    /// instance variable of it, a constant, or an immediate. `jit_enter`
+    /// roots them again after code that reads an enclosing scope, an
+    /// instance variable or a constant.
     pub locals: *mut Value,
-    /// Where the operand stack the code leaves is written, from the bottom,
+    /// The operand stack the frame has on entry, [`Activation::depth`] of
+    /// them from the bottom, and where the one the code leaves is written,
     /// [`Iseq::max_stack`] long.
     pub operands: *mut Value,
     /// The frame's `self`, for `PushSelf`.
@@ -81,7 +112,8 @@ pub struct Activation {
     pub fuel: u64,
     /// Written by the code: how many it ran, at most `fuel`.
     pub ran: u64,
-    /// Written by the code: how many values it wrote to `operands`.
+    /// How many operands the frame has on entry, in `operands`; written by
+    /// the code: how many values it left there.
     pub depth: u64,
     /// [`Activation::ops`] for `Float`.
     pub float_ops: u64,
@@ -92,7 +124,22 @@ pub struct Activation {
     /// `self`'s instance variables and the frame's sites' caches, when
     /// [`Compiled::ivars`] asked for them; nothing answers otherwise.
     pub ivars: Ivars,
+    /// The `pc` the frame is at: its first instruction, or one after a
+    /// call, where the code has a continuation (see "Calls" above).
+    pub entry: u64,
+    /// What each of the frame's constant sites answers, from its first,
+    /// `consts_len` of them, when [`Compiled::consts`] asked: the value its
+    /// cache holds for this frame's lexical scope at the current constant
+    /// epoch, or [`Value::UNDEF`], which no constant holds, for a site whose
+    /// cache does not answer or whose name has an autoload. Null otherwise.
+    pub consts: *const Value,
+    pub consts_len: u64,
 }
+
+/// What compiled code answers when it has no entry at
+/// [`Activation::entry`] for [`Activation::depth`] operands: it ran nothing
+/// and wrote nothing.
+pub const DECLINED: u64 = u64::MAX;
 
 /// `-@`'s bit in [`Activation::ops`] and [`Activation::float_ops`]: the one
 /// after the last [`crate::BinOp`].
@@ -176,6 +223,11 @@ pub struct Compiled {
     /// Whether the code reads or writes an instance variable:
     /// [`Activation::ivars`].
     pub ivars: bool,
+    /// Whether the code reads a constant: [`Activation::consts`].
+    pub consts: bool,
+    /// Whether the code has a continuation, an entry past its first
+    /// instruction: a frame at any other `pc` is not offered to it.
+    pub resumes: bool,
 }
 
 /// A backend: what makes a body's [`Compiled`] code.
@@ -207,6 +259,8 @@ pub struct Stats {
     /// Entries that ran nothing: out of fuel, or bailing at the first
     /// instruction on its operands.
     pub idle: u64,
+    /// Of `entered`, those at a continuation: back in a frame after a call.
+    pub resumed: u64,
 }
 
 /// A heap's JIT: its backend, and the code it made for each body.
@@ -218,10 +272,17 @@ pub(crate) struct Jit {
     /// By the body's call-cache base, which is unique to it in this heap
     /// (`CallCaches::enter`): `None` for a body compiled to nothing.
     code: HashMap<u32, Option<Compiled>>,
+    /// By the same base, for a body whose code reads constants: the name
+    /// each of its constant sites reads, as an index into
+    /// [`Iseq::symbols`], so that a site whose name has an autoload can be
+    /// told from one whose name has none.
+    const_names: HashMap<u32, Box<[u32]>>,
     /// Where compiled code writes its operands, grown to the deepest body.
     pub(crate) scratch: Vec<Value>,
     /// Where the enclosing scopes' locals are put for [`Activation::envs`].
     pub(crate) envs: Vec<Locals>,
+    /// Where the constant sites' answers are put for [`Activation::consts`].
+    pub(crate) consts: Vec<Value>,
     pub(crate) stats: Stats,
 }
 
@@ -232,8 +293,10 @@ impl Jit {
             compiler: None,
             started: false,
             code: HashMap::new(),
+            const_names: HashMap::new(),
             scratch: Vec::new(),
             envs: Vec::new(),
+            consts: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -245,6 +308,13 @@ impl Jit {
 
     pub(crate) fn stats(&self) -> Stats {
         self.stats
+    }
+
+    /// What each constant site of the body at `base` reads, by its index
+    /// into [`Iseq::symbols`]: see [`Jit::const_names`]. Empty for a body
+    /// whose code reads none.
+    pub(crate) fn const_names(&self, base: u32) -> &[u32] {
+        self.const_names.get(&base).map_or(&[], |names| &names[..])
     }
 
     /// The body's code, compiling it the first time it is asked for.
@@ -261,6 +331,19 @@ impl Jit {
             self.stats.compiled += 1;
         } else {
             self.stats.declined += 1;
+        }
+        if entry.is_some_and(|compiled| compiled.consts) {
+            let first = iseq.call_sites.len() as u32 + iseq.ivar_sites;
+            let mut names = vec![u32::MAX; iseq.const_sites as usize].into_boxed_slice();
+            for insn in &iseq.insns {
+                if let Insn::GetConst(name, _, site) = *insn
+                    && let Some(at) = site.checked_sub(first)
+                    && let Some(slot) = names.get_mut(at as usize)
+                {
+                    *slot = name;
+                }
+            }
+            self.const_names.insert(base, names);
         }
         self.code.insert(base, entry);
         entry

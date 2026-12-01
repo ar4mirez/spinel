@@ -62,12 +62,15 @@ const COUNT: &str =
 
 #[test]
 fn recursion_and_loops_run_compiled() {
-    // `fib`'s test and branch are compiled, and it bails at each send.
-    let stats = agree_compiled(&format!("{FIB}fib(15)"), 5_000);
+    // `fib` runs compiled to each send, and from after each send once the
+    // callee returns: all of it but the calls and the `Leave`s.
+    let stats = agree_compiled(&format!("{FIB}fib(15)"), 15_000);
     assert!(stats.entered >= 1_973, "a frame per call: {stats:?}");
+    assert!(stats.resumed >= 1_900, "back after the calls: {stats:?}");
     // The whole loop is compiled. It runs compiled until the first turn
     // check, a slice of 4,096 instructions, and the interpreter finishes it,
-    // since compiled code is entered only at a body's first instruction.
+    // since compiled code is entered only at a body's first instruction or
+    // after a call.
     agree_compiled(&format!("{COUNT}count(10_000)"), 4_000);
     agree_compiled(
         "def depth(n) = n == 0 ? 0 : depth(n - 1) + 1\ndepth(3_000)",
@@ -391,6 +394,184 @@ fn compiled_code_charges_the_budget_instruction_for_instruction() {
     );
     let (_, stats) = run(&source, true, Some(low));
     assert!(stats.unwrap().ran > 2_000);
+}
+
+#[test]
+fn calls_with_blocks_yield_and_super_go_on_compiled_after_them() {
+    let stats = agree_compiled(
+        "def twice(a)\n  r = 0\n  a.each { |x| r = r + yield(x) }\n  r + 1\nend\n\
+         def deep(n) = n == 0 ? 0 : deep(n - 1) + 1\n\
+         [twice([1, 2, 3]) { |x| x * 2 }, twice([4]) { |x| deep(x) }, deep(50)]",
+        200,
+    );
+    assert!(stats.resumed > 50, "{stats:?}");
+    // `super` with arguments and the zsuper form, and a keyword call.
+    let stats = agree_compiled(
+        "class A\n  def f(x, k: 1) = x + k\nend\n\
+         class B < A\n  def f(x, k: 2) = super(x, k: k) * 2 + super\nend\n\
+         [B.new.f(3), B.new.f(3, k: 10), A.new.f(1)]",
+        10,
+    );
+    assert!(stats.resumed > 0, "{stats:?}");
+}
+
+#[test]
+fn leaving_a_call_any_way_but_a_return_lands_where_the_interpreter_does() {
+    // A `break` out of a block ends the call the block was passed to, and
+    // the caller goes on after it, compiled.
+    agree_compiled(
+        "def first_big(a)\n  found = a.each { |x| break x if x > 2 }\n  found.is_a?(Integer) ? found + 100 : :none\nend\n\
+         [first_big([1, 5, 3]), first_big([1, 2])]",
+        4,
+    );
+    // An exception out of a callee lands in the caller's `rescue`.
+    agree_compiled(
+        "def risky(x) = x == 0 ? raise('zero') : x\n\
+         def safe(x)\n  a = 1\n  begin\n    a = a + risky(x)\n  rescue\n    a = a + 100\n  end\n  a + 1\nend\n\
+         [safe(1), safe(0), safe(2)]",
+        12,
+    );
+    // A `return` in a proc unwinds the frame that called it, and the one
+    // that made it, which never goes on after its call.
+    agree_compiled(
+        "def callp(pr) = pr.call + 1\ndef outer\n  pr = proc { return 10 }\n  callp(pr) + 5\nend\n\
+         def plain(x) = callp(-> { x }) + 5\n[outer, plain(1)]",
+        4,
+    );
+    // `throw` through compiled frames, and an `ensure` on the way.
+    agree(
+        "$log = []\ndef thrower(n) = n == 0 ? throw(:done, 7) : thrower(n - 1) + 1\n\
+         def guarded\n  x = 1\n  begin\n    x = x + thrower(3)\n  ensure\n    $log << x\n  end\nend\n\
+         [catch(:done) { guarded }, $log]",
+    );
+}
+
+#[test]
+fn a_call_the_caches_turn_down_is_made_by_the_interpreter() {
+    // A native answered in place: no frame comes back, and the rest of the
+    // body runs interpreted.
+    agree_compiled(
+        "def sizes(a) = a.size + a.size * 2\n[sizes([1, 2]), sizes([])]",
+        2,
+    );
+    // `method_missing`, a receiver of another class at the same site, and
+    // a method redefined between two calls.
+    let stats = agree_compiled(
+        "class M\n  def method_missing(name, *args) = args.size + 1\n  def g(x) = nope(x, x) + 1\nend\n\
+         class X\n  def v = 1\nend\nclass Y\n  def v = 2.5\nend\n\
+         def sum(objs)\n  t = 0\n  objs.each { |o| t = t + o.v }\n  t\nend\n\
+         class R\n  def v = 1\n  def run = v + v\nend\n\
+         r = R.new\nbefore = [r.run, r.run]\nclass R\n  def v = 20\nend\n\
+         [M.new.g(1), sum([X.new, Y.new, X.new]), (sum([X.new, 3]) rescue $!.class), before, r.run]",
+        10,
+    );
+    assert!(stats.resumed > 0, "{stats:?}");
+}
+
+#[test]
+fn a_frame_comes_back_to_compiled_code_after_a_fiber_or_a_thread_switch() {
+    agree_compiled(
+        "def step(x)\n  y = x + 1\n  z = Fiber.yield(y)\n  y + z + 10\nend\n\
+         f = Fiber.new { |x| step(x) }\n[f.resume(1), f.resume(5)]",
+        4,
+    );
+    agree_compiled(
+        &format!(
+            "{FIB}threads = (1..3).map {{ |k| Thread.new {{ fib(10 + k) }} }}\n\
+             [fib(12), threads.map(&:value)]"
+        ),
+        10_000,
+    );
+}
+
+#[test]
+fn constants_are_read_through_their_sites_caches() {
+    let stats = agree_compiled(
+        "K = 5\nmodule Mod\n  K = 7\n  def self.get = K\nend\ndef get_k = K\n\
+         class Node\n  def initialize(l, r)\n    @l = l\n    @r = r\n  end\n\
+         def check = @l ? 1 + @l.check + @r.check : 1\nend\n\
+         def make(d) = d == 0 ? Node.new(nil, nil) : Node.new(make(d - 1), make(d - 1))\n\
+         [get_k, get_k, Mod.get, Mod.get, make(4).check, make(4).check, ::K, Mod::K]",
+        100,
+    );
+    assert!(stats.resumed > 0, "{stats:?}");
+    // A body that starts with a constant read runs compiled once its cache
+    // holds it: three instructions a call, two of them reads.
+    // So it runs as many instructions compiled as its twin that adds two
+    // literals, but for the first call's, which fills the cache.
+    let literal = agree_compiled(
+        "K = 3\ndef k = 3 + 3\ndef run = 200.times { k }\nrun\nk",
+        500,
+    );
+    let read = agree_compiled(
+        "K = 3\ndef k = K + K\ndef run = 200.times { k }\nrun\nk",
+        500,
+    );
+    assert!(
+        read.ran + 3 >= literal.ran,
+        "the reads ran compiled: {read:?} against {literal:?}"
+    );
+    // A constant assigned between two reads, one removed, and one read
+    // under two lexical scopes.
+    agree_compiled(
+        "def get = [C, C + 1]\nC = 1\na = get\nObject.send(:remove_const, :C)\nC = 2\nb = get\n\
+         Object.send(:remove_const, :C)\nc = (get rescue $!.class)\n\
+         class A\n  K = :a\nend\nclass B\n  K = :b\nend\nK = :top\nblk = proc { K }\n\
+         code = 'def k = K'\nA.class_eval(code)\nB.class_eval(code)\n\
+         [a, b, c, A.new.k, B.new.k, A.new.k, A.class_eval(&blk), B.class_eval(&blk), blk.call]",
+        4,
+    );
+    // A name with an autoload is the interpreter's to load; once loaded,
+    // the read is compiled like any other.
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("differential-autoload");
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let zed = dir.join("zed.rb");
+    std::fs::write(&zed, "Zed = 42\n").expect("the autoloaded file");
+    agree(&format!(
+        "K2 = 3\nautoload :Zed, {:?}\ndef get = [K2, Zed]\n[get, get, get]",
+        zed.display().to_string()
+    ));
+    // An autoload of another name leaves a read the cache answers compiled.
+    let read = agree_compiled(
+        "autoload :Unused, '/nonexistent/unused'\nK = 3\ndef k = K + K\ndef run = 200.times { k }\nrun\nk",
+        500,
+    );
+    assert!(
+        read.ran + 3 >= literal.ran,
+        "the reads ran compiled with an autoload elsewhere: {read:?} against {literal:?}"
+    );
+}
+
+#[test]
+fn a_constant_compiled_code_stores_in_a_local_outlives_a_collection() {
+    agree_compiled(
+        "S = 'x' * 50\ndef take\n  x = S\n  Object.send(:remove_const, :S)\n  y = 'q' * 64\n  [x == 'x' * 50, x.size]\nend\n\
+         50_000.times { |i| [i] }\nGC.stress = true\nr = take\nGC.stress = false\nr",
+        2,
+    );
+}
+
+#[test]
+fn calls_charge_the_budget_instruction_for_instruction() {
+    // As for a loop: the fewest instructions `fib` needs is the same
+    // compiled, the calls and the code after them included.
+    let source = format!("{FIB}fib(12)");
+    let passes = |jit: bool, budget: u64| run(&source, jit, Some(budget)).0.is_ok();
+    let (mut low, mut high) = (1u64, 10_000_000u64);
+    assert!(passes(false, high));
+    while low < high {
+        let middle = u64::midpoint(low, high);
+        if passes(false, middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    assert!(passes(true, low), "the JIT needs more than {low}");
+    assert!(!passes(true, low - 1), "the JIT ran in fewer than {low}");
+    let (_, stats) = run(&source, true, Some(low));
+    let stats = stats.unwrap();
+    assert!(stats.resumed > 400 && stats.ran > 3_000, "{stats:?}");
 }
 
 /// The measured table `spinel-vm`'s own end-to-end test holds the interpreter

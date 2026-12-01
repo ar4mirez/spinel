@@ -1,7 +1,11 @@
 //! A [`Plan`] in Cranelift IR.
 //!
 //! One Cranelift block per reachable instruction, plus one bail-out block per
-//! instruction compiled code can stop at. The operand stack is a Cranelift
+//! instruction compiled code can stop at. The function is entered at the
+//! first instruction or at a continuation after a call: its entry block
+//! switches on [`Activation::entry`], loads the operands the frame has there
+//! and goes to that instruction's block, or answers [`DECLINED`] for a `pc`
+//! or a depth it has no entry for. The operand stack is a Cranelift
 //! variable per depth, so the frontend turns it into SSA values; the locals,
 //! the enclosing scopes' and `self`'s instance variables are loads and
 //! stores of the slots themselves, so a bail-out has nothing to write back
@@ -11,11 +15,12 @@
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{self, AbiParam, InstBuilder, MemFlags, types};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use spinel_vm::Value;
 use spinel_vm::bytecode::BinOp;
 use spinel_vm::jit::{
-    Activation, IVAR_ENTRY_INDEX, IVAR_ENTRY_SHAPE, IVAR_ENTRY_SIZE, Ivars, Locals, NEG_OPERATOR,
+    Activation, DECLINED, IVAR_ENTRY_INDEX, IVAR_ENTRY_SHAPE, IVAR_ENTRY_SIZE, Ivars, Locals,
+    NEG_OPERATOR,
 };
 
 use crate::lower::{Op, Plan, Step, Test};
@@ -52,6 +57,10 @@ pub fn build(func: &mut ir::Function, context: &mut FunctionBuilderContext, plan
     let ivar = |b: &mut FunctionBuilder, offset: usize| {
         field(b, std::mem::offset_of!(Activation, ivars) + offset)
     };
+    let consts = plan.consts.then(|| ConstFields {
+        values: field(&mut b, std::mem::offset_of!(Activation, consts)),
+        len: field(&mut b, std::mem::offset_of!(Activation, consts_len)),
+    });
     let (envs, ivars) = (
         (plan.env_depth > 0).then(|| field(&mut b, std::mem::offset_of!(Activation, envs))),
         plan.ivars.then(|| IvarFields {
@@ -77,10 +86,41 @@ pub fn build(func: &mut ir::Function, context: &mut FunctionBuilderContext, plan
         .iter()
         .map(|step| step.map(|_| b.create_block()))
         .collect();
-    b.ins()
-        .jump(blocks[0].expect("the first instruction is reached"), &[]);
-
     let block_at = |pc: usize| blocks[pc].expect("a successor the plan reached");
+
+    // Where to start: the first instruction with no operands, or a
+    // continuation with the operands the plan has there, which the frame
+    // has in `operands`.
+    let at = field(&mut b, std::mem::offset_of!(Activation, entry));
+    let given = field(&mut b, std::mem::offset_of!(Activation, depth));
+    let declined = b.create_block();
+    let mut starts = Switch::new();
+    let first = b.create_block();
+    starts.set_entry(0, first);
+    let continuations: Vec<(usize, ir::Block)> = plan
+        .entries
+        .iter()
+        .map(|&pc| (pc, b.create_block()))
+        .collect();
+    for &(pc, block) in &continuations {
+        starts.set_entry(pc as u128, block);
+    }
+    starts.emit(&mut b, at, declined);
+    b.switch_to_block(declined);
+    let answer = b.ins().iconst(word, DECLINED as i64);
+    b.ins().return_(&[answer]);
+    for (pc, start) in std::iter::once((0, first)).chain(continuations) {
+        b.switch_to_block(start);
+        let (_, depth) = plan.steps[pc].expect("an entry the plan reached");
+        let fits = b.ins().icmp_imm(IntCC::Equal, given, i64::from(depth));
+        guard(&mut b, fits, declined);
+        for (at, &var) in depth_vars[..depth as usize].iter().enumerate() {
+            let offset = i32::try_from(at * 8).expect("a small stack");
+            let value = b.ins().load(word, flags, operands, offset);
+            b.def_var(var, value);
+        }
+        b.ins().jump(block_at(pc), &[]);
+    }
     for (pc, step) in plan.steps.iter().enumerate() {
         let Some((step, depth)) = *step else { continue };
         let depth = depth as usize;
@@ -107,9 +147,13 @@ pub fn build(func: &mut ir::Function, context: &mut FunctionBuilderContext, plan
         b.ins().return_(&[pc_word]);
 
         b.switch_to_block(here);
-        let Step::Lowered(op) = step else {
-            b.ins().jump(bail, &[]);
-            continue;
+        // A call is the interpreter's to make, and charged when it makes it.
+        let op = match step {
+            Step::Lowered(op) if !matches!(op, Op::Call { .. }) => op,
+            Step::Lowered(_) | Step::Bail => {
+                b.ins().jump(bail, &[]);
+                continue;
+            }
         };
         // Fuel first: out of it, the interpreter runs this instruction, with
         // its slow step before it.
@@ -196,6 +240,22 @@ pub fn build(func: &mut ir::Function, context: &mut FunctionBuilderContext, plan
                 b.ins().store(flags, value, at, 0);
                 b.ins().jump(block_at(pc + 1), &[]);
             }
+            Op::GetConst(site) => {
+                let consts = consts.expect("the plan reads constants");
+                let inside =
+                    b.ins()
+                        .icmp_imm(IntCC::UnsignedGreaterThan, consts.len, i64::from(site));
+                guard(&mut b, inside, bail);
+                let offset = i32::try_from(u64::from(site) * 8).expect("a small body");
+                let value = b.ins().load(word, flags, consts.values, offset);
+                // `UNDEF` for a site whose cache does not answer.
+                let found = b.ins().icmp_imm(IntCC::NotEqual, value, bits(Value::UNDEF));
+                guard(&mut b, found, bail);
+                charge(&mut b);
+                b.def_var(depth_vars[depth], value);
+                b.ins().jump(block_at(pc + 1), &[]);
+            }
+            Op::Call { .. } => unreachable!("a call stops compiled code"),
             Op::Jump(target) => {
                 charge(&mut b);
                 b.ins().jump(block_at(target), &[]);
@@ -324,6 +384,13 @@ pub fn signature(call_conv: cranelift_codegen::isa::CallConv) -> ir::Signature {
 /// A value's word, as Cranelift's immediates take it.
 fn bits(value: Value) -> i64 {
     value.to_bits() as i64
+}
+
+/// [`Activation::consts`] and its length, loaded once on entry.
+#[derive(Clone, Copy)]
+struct ConstFields {
+    values: ir::Value,
+    len: ir::Value,
 }
 
 /// The fields of [`Activation::ivars`], loaded once on entry.

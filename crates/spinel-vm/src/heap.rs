@@ -3067,6 +3067,10 @@ impl<'h> HandleScope<'h> {
         self.heap.jit.as_deref_mut()
     }
 
+    pub(crate) fn jit_ref(&self) -> Option<&crate::jit::Jit> {
+        self.heap.jit.as_deref()
+    }
+
     pub fn set_parser(&mut self, parser: Parser) {
         self.heap.parser = Some(parser);
     }

@@ -2945,10 +2945,10 @@ fn run<'h>(
                 limit = deadline.max(slice_end).max(trace_floor).max(tp_floor);
                 reload!();
                 // A frame that has run nothing yet runs its compiled code
-                // first, when a JIT is installed (#120), and the loop goes on
-                // where that bailed out.
+                // first, when a JIT is installed (#120), and one back on top
+                // after a call goes on in its code after that call; the loop
+                // goes on where the code bailed out.
                 if jit
-                    && cur_pc == 0
                     && let Some(pc) = jit_enter(
                         scope,
                         &mut stack,
@@ -20308,9 +20308,10 @@ pub fn install_primitives(scope: &mut HandleScope<'_>) {
     }
 }
 
-/// Run the compiled code of `frame`, the frame on top, which has run nothing
-/// yet (#120): answers the `pc` the loop goes on at, having charged `budget`
-/// for what ran and pushed the operands the code left, or `None` when nothing
+/// Run the compiled code of `frame`, the frame on top (#120), at its first
+/// instruction or at a continuation after a call, whichever its `pc` is:
+/// answers the `pc` the loop goes on at, having charged `budget` for what ran
+/// and left on the stack the operands the code left, or `None` when nothing
 /// ran compiled and nothing changed. See [`crate::jit`].
 ///
 /// `limit` is the loop's: the budget at or below which an instruction takes
@@ -20326,15 +20327,19 @@ fn jit_enter(
     // k-th runs at `budget - k`, and the slow step is at `limit`.
     let fuel = budget.saturating_sub(limit).saturating_sub(1);
     let iseq = &*frame.iseq;
+    let room = iseq.max_stack.max(1);
+    let depth = stack.len().checked_sub(frame.base)?;
     if fuel == 0
-        || frame.pc != 0
         || !frame.locals_on_stack
-        || stack.len() != frame.base
+        || depth > room
         || frame.base - frame.floor != iseq.locals.len()
     {
         return None;
     }
     let compiled = scope.jit_mut()?.entry(frame.cache_base, iseq)?;
+    if frame.pc != 0 && !compiled.resumes {
+        return None;
+    }
     let ops = native_ops(scope, frame, 0);
     let float_ops = native_ops(scope, frame, 1);
     let ivars = if compiled.ivars {
@@ -20361,15 +20366,43 @@ fn jit_enter(
         envs.push(locals);
     }
     let resolved = envs.len() == usize::from(compiled.env_depth);
+    // What each constant site answers now, as `light_more` asks its cache:
+    // at the current epoch, for this frame's lexical scope. Nothing compiled
+    // code does can change either, so the answers hold for the whole run.
+    let mut consts = std::mem::take(&mut scope.jit_mut()?.consts);
+    consts.clear();
+    if compiled.consts {
+        let first = iseq.call_sites.len() as u32 + iseq.ivar_sites;
+        let epoch = scope.classes().const_epoch();
+        let autoloads = scope.any_autoloads();
+        let symbols = iseq.symbol_ids();
+        let names = scope.jit_ref()?.const_names(frame.cache_base);
+        let caches = scope.call_caches();
+        consts.extend((0..iseq.const_sites).map(|site| {
+            // A name with an autoload is the interpreter's, which loads it.
+            let loads = autoloads
+                && names
+                    .get(site as usize)
+                    .and_then(|&name| symbols.get(name as usize))
+                    .is_none_or(|&symbol| scope.autoloads(symbol));
+            let slot = frame.cache_base + first + site;
+            caches
+                .scoped_constant(slot, epoch, frame.cref)
+                .filter(|_| !loads)
+                .unwrap_or(Value::UNDEF)
+        }));
+    }
     let jit = scope.jit_mut()?;
     jit.envs = envs;
+    jit.consts = consts;
     if !resolved {
         return None;
     }
-    let room = iseq.max_stack.max(1);
     if jit.scratch.len() < room {
         jit.scratch.resize(room, Value::NIL);
     }
+    // The operands above the locals, which the code takes as its own.
+    jit.scratch[..depth].copy_from_slice(&stack.values[frame.base..]);
     let locals = &mut stack.values[frame.floor..frame.base];
     let mut activation = crate::jit::Activation {
         locals: locals.as_mut_ptr(),
@@ -20378,7 +20411,7 @@ fn jit_enter(
         ops: u64::from(ops),
         fuel,
         ran: 0,
-        depth: 0,
+        depth: depth as u64,
         float_ops: u64::from(float_ops),
         envs: if jit.envs.is_empty() {
             std::ptr::null()
@@ -20386,29 +20419,42 @@ fn jit_enter(
             jit.envs.as_ptr()
         },
         ivars,
+        entry: frame.pc as u64,
+        consts: if jit.consts.is_empty() {
+            std::ptr::null()
+        } else {
+            jit.consts.as_ptr()
+        },
+        consts_len: jit.consts.len() as u64,
     };
     // SAFETY: `locals` is the frame's `Iseq::locals.len()` locals and
-    // `operands` at least `Iseq::max_stack` values, both borrowed mutably
-    // here and touched by nothing else until the call returns; `envs` and
-    // `ivars` are what `jit_locals` and `jit_ivars` found just now, which
-    // nothing compiled code does can move; and the backend made `entry`
-    // for this body: see `jit::Entry`.
+    // `operands` at least `Iseq::max_stack` values, `depth` of them the
+    // frame's operands, both borrowed mutably here and touched by nothing
+    // else until the call returns; `envs`, `ivars` and `consts` are what
+    // `jit_locals`, `jit_ivars` and the constant caches gave just now, which
+    // nothing compiled code does can move; and the backend made `entry` for
+    // this body: see `jit::Entry`.
     let pc = unsafe { (compiled.entry)(&raw mut activation) };
-    let depth = usize::try_from(activation.depth).unwrap_or(usize::MAX);
+    if pc == crate::jit::DECLINED {
+        // No entry there for these operands: nothing ran, nothing changed.
+        return None;
+    }
+    let left = usize::try_from(activation.depth).unwrap_or(usize::MAX);
     assert!(
         usize::try_from(pc).is_ok_and(|pc| pc < iseq.insns.len())
-            && depth <= room
+            && left <= room
             && activation.ran <= fuel,
-        "compiled code for {} answered pc {pc}, depth {depth}, ran {} of {fuel}",
+        "compiled code for {} answered pc {pc}, depth {left}, ran {} of {fuel}",
         iseq.name,
         activation.ran,
     );
-    stack.values.extend_from_slice(&jit.scratch[..depth]);
+    stack.truncate(frame.base);
+    stack.values.extend_from_slice(&jit.scratch[..left]);
     // A local the code wrote may now hold the only reference to a value it
-    // read from `self`'s instance variables or an enclosing scope, which no
-    // handle names: the loop roots the frame's locals again before the next
-    // instruction can collect.
-    if compiled.ivars || compiled.env_depth > 0 {
+    // read from `self`'s instance variables, an enclosing scope or a
+    // constant, which no handle names: the loop roots the frame's locals
+    // again before the next instruction can collect.
+    if compiled.ivars || compiled.env_depth > 0 || compiled.consts {
         stack.unsettle(frame.floor);
     }
     *budget -= activation.ran;
@@ -20416,6 +20462,9 @@ fn jit_enter(
     jit.stats.ran += activation.ran;
     if activation.ran == 0 {
         jit.stats.idle += 1;
+    }
+    if frame.pc != 0 {
+        jit.stats.resumed += 1;
     }
     usize::try_from(pc).ok()
 }
@@ -33155,6 +33204,10 @@ mod jit_tests {
         // room for at least one operand (`Entry`).
         unsafe {
             let activation = &mut *activation;
+            // Its one entry: the first instruction, with no operands.
+            if activation.entry != 0 || activation.depth != 0 {
+                return crate::jit::DECLINED;
+            }
             let b = *activation.locals.add(1);
             *activation.locals = b;
             *activation.operands = b;
@@ -33177,6 +33230,8 @@ mod jit_tests {
             entry,
             env_depth: 0,
             ivars: false,
+            consts: false,
+            resumes: false,
         })
     }
 
@@ -33324,6 +33379,8 @@ mod jit_tests {
             entry: outer_and_ivar,
             env_depth: 2,
             ivars: true,
+            consts: false,
+            resumes: false,
         }))))
     }
 
@@ -33384,5 +33441,131 @@ mod jit_tests {
             None
         );
         assert_eq!(budget, 98);
+    }
+
+    /// `x = <call>; [x, K]`'s code after the call, as compiled code would
+    /// run it from its continuation at 1, with the call's answer as its one
+    /// operand: stores it, pushes the local and what constant site 0 answers,
+    /// and bails at the `NewArray`. Anywhere else, or with any other depth,
+    /// it has no entry.
+    unsafe extern "C" fn after_call(activation: *mut Activation) -> u64 {
+        // SAFETY: `jit_enter` hands a valid activation, with one local, room
+        // for two operands, `depth` of them the frame's, and the constant
+        // answers `Compiled` asked for.
+        unsafe {
+            let activation = &mut *activation;
+            if activation.entry != 1 || activation.depth != 1 {
+                return crate::jit::DECLINED;
+            }
+            assert_eq!(activation.consts_len, 1);
+            let constant = *activation.consts;
+            if constant == Value::UNDEF {
+                // Its cache does not answer: bail at the read, the answer
+                // stored in the local and pushed again, where it already is.
+                *activation.locals = *activation.operands;
+                activation.ran = 2;
+                activation.depth = 1;
+                return 3;
+            }
+            // The local, pushed again where the answer was.
+            *activation.locals = *activation.operands;
+            *activation.operands.add(1) = constant;
+            activation.ran = 3;
+            activation.depth = 2;
+        }
+        4
+    }
+
+    fn resumes() -> Option<Box<dyn Compiler>> {
+        Some(Box::new(Fake(Some(Compiled {
+            entry: after_call,
+            env_depth: 0,
+            ivars: false,
+            consts: true,
+            resumes: true,
+        }))))
+    }
+
+    #[test]
+    fn compiled_code_goes_on_after_a_call_and_reads_cached_constants_under_miri() {
+        let body = Arc::new(Iseq {
+            name: "body".into(),
+            insns: vec![
+                Insn::Send(0),
+                Insn::SetLocal(0, 0),
+                Insn::GetLocal(0, 0),
+                Insn::GetConst(0, ConstScope::Lexical, 0),
+                Insn::NewArray(2),
+                Insn::Leave,
+            ],
+            locals: vec!["x".into()],
+            symbols: vec!["K".into()],
+            const_sites: 1,
+            max_stack: 2,
+            ..Iseq::default()
+        });
+        let mut heap = Heap::new();
+        let mut scope = heap.scope();
+        scope.bootstrap();
+        let int = |n| Value::fixnum(n).unwrap();
+        let (base, entered) = scope.call_caches_mut().enter(&body);
+        scope.set_jit(resumes);
+        let mut call = frame(entered, base, 1);
+        let mut stack = Stack::with_capacity(4);
+        stack.push(Value::NIL);
+        stack.push(int(5));
+        stack.settle();
+
+        // At the first instruction there is no entry: nothing changes.
+        let mut budget = 100;
+        assert_eq!(
+            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
+            None
+        );
+        assert_eq!(&stack[..], &[Value::NIL, int(5)]);
+
+        // Back after the call, with an empty cache: the code goes on to the
+        // constant read and bails there.
+        call.pc = 1;
+        assert_eq!(
+            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
+            Some(3)
+        );
+        assert_eq!(&stack[..], &[int(5), int(5)]);
+        assert_eq!(budget, 98);
+
+        // A cache filled at the current epoch, for this frame's scope, is
+        // what the code reads.
+        let epoch = scope.classes().const_epoch();
+        let object = scope.class_object(Builtin::Object.id());
+        scope.call_caches_mut().fill_constant(
+            base,
+            crate::callcache::ConstEntry {
+                epoch,
+                cref: CrefId::ROOT,
+                from: Builtin::Object.id(),
+                value: object,
+            },
+        );
+        stack.truncate(1);
+        stack.push(int(6));
+        stack.settle();
+        assert_eq!(
+            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
+            Some(4)
+        );
+        assert_eq!(&stack[..], &[int(6), int(6), object]);
+        // The local the code wrote is rooted again with the operands.
+        assert_eq!(stack.fresh(), &[int(6), int(6), object]);
+        let stats = scope.jit_stats().unwrap();
+        assert_eq!((stats.entered, stats.resumed, stats.ran), (2, 2, 5));
+
+        // Another depth at the same `pc`: no entry.
+        stack.truncate(1);
+        assert_eq!(
+            jit_enter(&mut scope, &mut stack, &call, &mut budget, 0),
+            None
+        );
+        assert_eq!(&stack[..], &[int(6)]);
     }
 }
