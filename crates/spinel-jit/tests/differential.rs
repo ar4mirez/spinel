@@ -526,8 +526,16 @@ fn the_eval_table_answers_the_same_tiered_at_2() {
     eval_table(Mode::Tiered(2));
 }
 
+/// Held by each run of the table: its rows ask what the process's file
+/// descriptors are (a closed pipe's number handed out again), which a second
+/// table running on another thread of this process would change under them.
+static EVAL_TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn eval_table(mode: Mode) {
     const TABLE: &str = include_str!("../../spinel-vm/tests/eval.txt");
+    let _alone = EVAL_TABLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut checked = 0;
     let mut ran = 0;
     let mut wrong = Vec::new();

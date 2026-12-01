@@ -47,6 +47,18 @@ RubyGems finds its directories in `RbConfig::CONFIG`. Spinel installs nothing be
 
 Bin stubs in `.spinel/gem_home/bin/` start with `#!/usr/bin/env spinel` and call `Gem.activate_bin_path`, the same shape RubyGems generates. A program whose first line is a `#!` naming neither `ruby` nor `spinel` starts at the first later `#!` line naming one, as if `-x` had been given: CRuby looks for its engine's name, and Spinel looks for both its own and `ruby`'s, so stubs and scripts written for `ruby` both run. `Gem.ruby` returns the absolute path of the running `spinel` binary so anything that spawns "the current Ruby" spawns Spinel.
 
+## The JIT
+
+The JIT is off unless `SPINEL_JIT` turns it on, for every program `spinel` runs: `spinel run`, `spinel <file>` and `ruby`'s command line (`spinel -e`) alike (`docs/engine.md`, "JIT"):
+
+| `SPINEL_JIT` | what is compiled |
+|---|---|
+| unset, or anything else | nothing: the interpreter runs everything |
+| `tiered` | each body once it has been entered `SPINEL_JIT_THRESHOLD` times, on that entry (#121) |
+| `force` | every body on its first entry, the core library's included: `tiered` at a threshold of 1 (#120) |
+
+`SPINEL_JIT_THRESHOLD` is a whole number from 1 to 4294967295, 30 when unset, and read only under `tiered`. Anything else, `0` included, prints `spinel: warning: SPINEL_JIT_THRESHOLD=<value> is not a whole number from 1 to 4294967295; using the default, 30` on standard error, and the program runs at 30. A body is a method, a block or a class body, and an entry is a frame of it starting to run; a loop's iterations are not counted. `--jit` and the other `ruby` JIT switches are accepted and ignored. What each mode costs and saves is measured by `bench/jit.sh` (`bench/README.md`, "The JIT's warmup cost"). Checked by `crates/spinel-cli/tests/jit.rs`.
+
 ## `spinel x`
 
 `spinel x rubocop --version` runs a gem's executable without installing it into the project (#68), as RubyGems' `gem exec` and uv's `uvx` do. `crates/spinel-cli/src/x.rs` puts `spinel install`'s pieces in a different order: no Gemfile and no lockfile, and nothing read from or written to the current directory.

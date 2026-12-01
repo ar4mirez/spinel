@@ -89,7 +89,7 @@ render() {
     END {
       line = "Spinel at `" spinel "`"
       if (baseline != "") line = line ", beside " baseline
-      print line ". " runs "; " machine "."
+      print line ". " toupper(substr(runs, 1, 1)) substr(runs, 2) "; " machine "."
       print ""
       if (want == "yjit") {
         print "Each cell is the first iteration, then the median of the five after it, in milliseconds."
@@ -157,7 +157,7 @@ check() {
   # Every program in every mode.
   local count expected
   count="$(awk -F'\t' '$1 == "yjit" || $1 == "file"' "$results" | wc -l | tr -d ' ')"
-  expected=$(($(programs | wc -l) * $(wc -w <<< "$modes")))
+  expected=$(($(programs | wc -l) * $(awk -F'\t' '$1 == "modes" { print NF - 1 }' "$results")))
   if [[ "$count" -ne "$expected" ]]; then
     echo "bench/jit.sh: results.tsv has $count readings, not one per program and mode ($expected); run bench/jit.sh" >&2
     return 1
